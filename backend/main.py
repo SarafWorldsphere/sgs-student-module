@@ -12,8 +12,6 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 import psycopg
-import boto3
-from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -32,6 +30,7 @@ from student_analysis import create_student_analysis_router
 from student_timetable import create_student_timetable_router
 from notification_order import newest_notifications
 from utils.ai_tracker import log_ai_usage
+from s3_client import get_s3_client
 
 
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
@@ -168,31 +167,6 @@ async def get_connection():
 
 
 STUDY_MATERIAL_ENTITY_TYPE = "CHAPTER_STUDY_MATERIAL"
-
-
-def get_s3_client():
-    region = (os.getenv("AWS_REGION") or "").strip()
-    access_key = (os.getenv("AWS_ACCESS_KEY_ID") or "").strip()
-    secret_key = (os.getenv("AWS_SECRET_ACCESS_KEY") or "").strip()
-
-    if not region or not access_key or not secret_key:
-        raise HTTPException(
-            status_code=500,
-            detail="AWS S3 credentials are not fully configured in backend/.env.",
-        )
-
-    return boto3.client(
-        "s3",
-        region_name=region,
-        endpoint_url=f"https://s3.{region}.amazonaws.com",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        aws_session_token=(os.getenv("AWS_SESSION_TOKEN") or "").strip() or None,
-        config=Config(
-            signature_version="s3v4",
-            s3={"addressing_style": "virtual"},
-        ),
-    )
 
 
 def parse_s3_location(file_url: str) -> tuple[str, str]:
@@ -587,9 +561,11 @@ async def get_current_assignments(
                         a.subject_id,
                         r.assignment_result_id,
                         r.status AS submission_status,
-                        r.marks_obtained,
-                        r.total_marks,
-                        r.percentage,
+                        grading.marks_obtained,
+                        grading.total_marks,
+                        CASE WHEN grading.total_marks > 0
+                             THEN ROUND(grading.marks_obtained * 100 / grading.total_marks, 2)
+                             ELSE NULL END AS percentage,
                         r.submitted_at,
                         r.submitted_file_name,
                         r.submitted_file_size
@@ -597,10 +573,15 @@ async def get_current_assignments(
                     LEFT JOIN assignment_results r
                       ON r.assignment_id = a.assignment_id
                      AND r.student_id = %s
-                     AND COALESCE(r.record_status, 'ACTIVE') = 'ACTIVE'
+                     AND LOWER(COALESCE(r.record_status, 'Active')) = 'active'
+                    LEFT JOIN LATERAL (
+                        SELECT
+                            NULLIF(to_jsonb(r)->>'marks_obtained', '')::numeric AS marks_obtained,
+                            NULLIF(to_jsonb(r)->>'total_marks', '')::numeric AS total_marks
+                    ) grading ON true
                     WHERE a.class_id = %s
                       AND COALESCE(a.record_status, 'Active') = 'Active'
-                    ORDER BY a.due_date ASC NULLS LAST, a.assignment_id DESC
+                    ORDER BY a.created_datetime DESC NULLS LAST, a.assignment_id DESC
                     """,
                     (student_id, class_id),
                 )
@@ -725,7 +706,7 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                     FROM assignment_results
                     WHERE assignment_id = %s
                       AND student_id = %s
-                      AND COALESCE(record_status, 'ACTIVE') = 'ACTIVE'
+                      AND LOWER(COALESCE(record_status, 'Active')) = 'active'
                     LIMIT 1;
                     """,
                     (payload.assignment_id, student["student_id"]),
@@ -1525,6 +1506,8 @@ async def fetch_quiz_study_material_parts(chapter_id: int) -> tuple[list[dict], 
     max_total_bytes = 18 * 1024 * 1024
 
     try:
+        if not rows:
+            return [], []
         client = await run_in_threadpool(get_s3_client)
         configured_bucket = (os.getenv("AWS_S3_BUCKET_NAME") or "").strip()
         for row in rows:
@@ -1532,7 +1515,11 @@ async def fetch_quiz_study_material_parts(chapter_id: int) -> tuple[list[dict], 
             if configured_bucket and bucket != configured_bucket:
                 raise ValueError("Study material metadata points to a different S3 bucket.")
             response = await run_in_threadpool(client.get_object, Bucket=bucket, Key=object_key)
-            file_bytes = await run_in_threadpool(response["Body"].read, max_total_bytes - total_bytes + 1)
+            body = response["Body"]
+            try:
+                file_bytes = await run_in_threadpool(body.read, max_total_bytes - total_bytes + 1)
+            finally:
+                await run_in_threadpool(body.close)
             if not file_bytes or total_bytes + len(file_bytes) > max_total_bytes:
                 continue
 
@@ -1631,13 +1618,17 @@ async def save_quiz_result(payload: QuizResultInput):
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     """
-                    SELECT subject_id
-                    FROM chapter_content
-                    WHERE chapter_id = %s
-                    ORDER BY chapter_content_id DESC
+                    SELECT content.subject_id
+                    FROM chapter_content content
+                    JOIN subject_master subject ON subject.subject_id = content.subject_id
+                    WHERE content.chapter_id = %s
+                      AND subject.class_id = %s
+                      AND COALESCE(content.is_active, true) = true
+                      AND LOWER(COALESCE(content.record_status, 'Active')) = 'active'
+                    ORDER BY content.chapter_content_id DESC
                     LIMIT 1;
                     """,
-                    (payload.chapter_id,),
+                    (payload.chapter_id, student["class_id"]),
                 )
                 chapter = await cursor.fetchone()
                 if chapter is None:
@@ -2272,20 +2263,26 @@ async def generate_study_content(payload: StudyContentGenerationInput):
 
     query = """
         SELECT
-            chapter_content_id,
-            content_title,
-            full_text_content
-        FROM chapter_content
-        WHERE chapter_content_id = %s
-          AND full_text_content IS NOT NULL
-          AND BTRIM(full_text_content) <> ''
+            content.chapter_content_id,
+            content.chapter_id,
+            content.content_title,
+            COALESCE(content.full_text_content, '') AS full_text_content
+        FROM chapter_content content
+        JOIN subject_master subject ON subject.subject_id = content.subject_id
+        JOIN student_master student ON student.class_id = subject.class_id
+        WHERE content.chapter_content_id = %s
+          AND student.student_id = %s
+          AND COALESCE(student.is_active, true) = true
+          AND LOWER(COALESCE(student.record_status, 'Active')) = 'active'
+          AND COALESCE(content.is_active, true) = true
+          AND LOWER(COALESCE(content.record_status, 'Active')) = 'active'
         LIMIT 1;
     """
 
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query, (payload.chapter_content_id,))
+                await cursor.execute(query, (payload.chapter_content_id, payload.student_id))
                 chapter = await cursor.fetchone()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
@@ -2299,6 +2296,13 @@ async def generate_study_content(payload: StudyContentGenerationInput):
         raise HTTPException(status_code=404, detail="Chapter content not found.")
 
     chapter_text = str(chapter["full_text_content"])[:18000]
+    resource_parts, source_files = await fetch_quiz_study_material_parts(chapter["chapter_id"])
+    if not resource_parts and not chapter_text.strip():
+        raise HTTPException(status_code=404, detail="No study material is available for this chapter.")
+    source_instruction = (
+        "Use the attached chapter PDFs as the authoritative source."
+        if resource_parts else "Use only the chapter content below."
+    )
     prompt = f"""
         You are an expert school teacher. Generate personalized study content for a student.
 
@@ -2319,7 +2323,7 @@ async def generate_study_content(payload: StudyContentGenerationInput):
         - For Fast Reader, keep notes concise and add challenging practice.
         - For Average Reader, use balanced explanation and checkpoint questions.
         - For Slow Reader, use simple words, smaller points, and easier questions.
-        - Use only the chapter content below.
+        - {source_instruction}
 
         Chapter content:
         {chapter_text}
@@ -2332,6 +2336,7 @@ async def generate_study_content(payload: StudyContentGenerationInput):
             module_name="AI Learning Path",
             feature_used="Study Content Generation",
             user_email=await fetch_student_email(payload.student_id),
+            resource_parts=resource_parts,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
@@ -2342,6 +2347,8 @@ async def generate_study_content(payload: StudyContentGenerationInput):
         "chapter_title": chapter["content_title"],
         "classification": classification,
         "generated_content": generated_content,
+        "resource_count": len(source_files),
+        "source_files": source_files,
     }
 
 

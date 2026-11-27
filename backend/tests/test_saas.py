@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+from io import BytesIO
+import base64
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
@@ -166,7 +168,7 @@ class RealTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
             async with database.database_connection() as c:
                 for operation in [c.commit,c.rollback]:
                     await operation()
-                    rows=await (await c.execute('SELECT full_name FROM student_master')).fetchall()
+                    rows=await (await c.execute('SELECT full_name FROM student_master WHERE student_id IN (%s,%s)',(self.students[A],self.students[B]))).fetchall()
                     self.assertEqual([r[0] for r in rows],['SGS Student'])
 
     async def test_cross_school_update_and_insert_fail(self):
@@ -212,6 +214,105 @@ class RealTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
         body['assignment_id']=self.assignments[B]
         response=await self.client.post('/assignments/submit',json=body)
         self.assertEqual(response.status_code,404,response.text)
+
+    async def test_phone_only_student_reads_own_class_features(self):
+        with psycopg.connect(ADMIN_URL) as db:
+            apply_rls(db,A)
+            student=db.execute("INSERT INTO student_master (full_name,student_phone,class_id,record_status,is_active) VALUES ('Phone Test','9888800001',%s,'Active',true) RETURNING student_id",(self.classes[A],)).fetchone()[0]
+        def remove_phone_fixture():
+            with psycopg.connect(ADMIN_URL) as db:
+                apply_rls(db,A)
+                db.execute('DELETE FROM student_master WHERE student_id=%s',(student,))
+        self.addCleanup(remove_phone_fixture)
+        for path in ['/students/current','/classes','/assignments/current','/quiz-results','/student-analysis','/student-progress']:
+            response=await self.client.get(path,params={'email':'9888800001'})
+            self.assertEqual(response.status_code,200,response.text)
+        profile=await self.client.get('/students/current',params={'email':'9888800001'})
+        self.assertEqual(profile.json()['student']['student_id'],student)
+
+    async def test_assignments_read_canonical_marks_newest_first_and_resubmit(self):
+        """Kit has marks/total_marks, no percentage column; mixed case is historical."""
+        # Older kit revisions lack grading columns entirely. Listing must still work.
+        original=await self.client.get('/assignments/current',params={'email':'shared@example.com'})
+        self.assertEqual(original.status_code,200,original.text)
+        with psycopg.connect(ADMIN_URL) as db:
+            apply_rls(db, A)
+            # Reproduce the deployed SaaS schema's optional grading extension locally.
+            db.execute('ALTER TABLE assignment_results ADD COLUMN IF NOT EXISTS marks_obtained numeric, ADD COLUMN IF NOT EXISTS total_marks numeric')
+            # Deliberately reverse creation/due order: newest is first, even if due later.
+            first = db.execute("INSERT INTO assignment_master (class_id,assignment_title,due_date,created_datetime,record_status) VALUES (%s,'Older',CURRENT_DATE,now()-interval '2 days','Active') RETURNING assignment_id", (self.classes[A],)).fetchone()[0]
+            newer = db.execute("INSERT INTO assignment_master (class_id,assignment_title,due_date,created_datetime,record_status) VALUES (%s,'Newest',CURRENT_DATE+20,now()+interval '1 day','Active') RETURNING assignment_id", (self.classes[A],)).fetchone()[0]
+            result_id = db.execute("INSERT INTO assignment_results (assignment_id,student_id,status,marks_obtained,total_marks,record_status) VALUES (%s,%s,'Reviewed',12,15,'Active') RETURNING assignment_result_id", (newer,self.students[A])).fetchone()[0]
+        listed = await self.client.get('/assignments/current', params={'email':'shared@example.com'})
+        self.assertEqual(listed.status_code,200,listed.text)
+        items = listed.json()['assignments']
+        self.assertEqual(items[0]['assignment_id'],newer)
+        self.assertEqual(items[0]['percentage'],80)
+        pdf = b'%PDF-1.4\nassignment test\n%%EOF'
+        body={'assignment_id':newer,'student_email':'shared@example.com','file_name':'answer.pdf','file_type':'application/pdf','file_size':len(pdf),'file_content_base64':base64.b64encode(pdf).decode()}
+        for _ in range(2):
+            saved=await self.client.post('/assignments/submit',json=body)
+            self.assertEqual(saved.status_code,200,saved.text)
+        with psycopg.connect(ADMIN_URL) as db:
+            apply_rls(db,A)
+            rows=db.execute('SELECT assignment_result_id,submitted_file_content FROM assignment_results WHERE assignment_id=%s AND student_id=%s',(newer,self.students[A])).fetchall()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0][0],result_id)
+        self.assertEqual(bytes(rows[0][1]),pdf)
+        again=await self.client.get('/assignments/current',params={'email':'shared@example.com'})
+        self.assertEqual(again.json()['assignments'][0]['status'],'Submitted')
+
+    async def test_pdf_only_chapter_drives_learning_content_quiz_and_mock_test(self):
+        with psycopg.connect(ADMIN_URL) as db:
+            apply_rls(db,A)
+            chapter=db.execute("INSERT INTO chapter_master (subject_id,chapter_name,record_status) VALUES (%s,'PDF chapter','Active') RETURNING chapter_id",(self.subjects[A],)).fetchone()[0]
+            content=db.execute("INSERT INTO chapter_content (chapter_id,subject_id,content_title,full_text_content,record_status) VALUES (%s,%s,'PDF chapter','','Active') RETURNING chapter_content_id",(chapter,self.subjects[A])).fetchone()[0]
+            db.execute("INSERT INTO file_storage_metadata (entity_type,entity_id,file_name,file_url,record_status) VALUES ('CHAPTER_STUDY_MATERIAL',%s,'chapter.pdf',%s,'Active')",(chapter,f's3://sample/{A}/chapter.pdf'))
+        parts=[]
+        s3=Mock()
+        s3.get_object.side_effect=lambda **_: {'Body':BytesIO(b'%PDF-1.4\nchapter test\n%%EOF')}
+        quiz=[{'question':f'Question {n}', 'options':['A','B','C','D'],'answer':'A','explanation':'Example'} for n in range(5)]
+        async def generate(prompt, **kwargs):
+            parts.append(kwargs.get('resource_parts'))
+            return {'simple_notes':['From PDF'],'key_terms':[],'recap':'Summary','practice_questions':[]} if kwargs['module_name']=='AI Learning Path' else {'quiz':quiz}
+        with patch('main.get_s3_client',return_value=s3), patch('main.gemini_generate_json',side_effect=generate), patch.dict(os.environ,{'AWS_S3_BUCKET_NAME':''}):
+            response=await self.client.post('/ai/generate-study-content',json={'student_id':self.students[A],'chapter_content_id':content})
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json()['source_files'],['chapter.pdf'])
+            self.assertEqual(response.json()['generated_content']['simple_notes'],['From PDF'])
+            for path in ['/ai/generate-quiz','/ai/generate-mock-test']:
+                generated=await self.client.post(path,json={'user_email':'shared@example.com','chapter_id':chapter})
+                self.assertEqual(generated.status_code,200,generated.text)
+                self.assertEqual(len(generated.json().get('quiz',generated.json().get('questions',[]))),5)
+        self.assertEqual(len(parts),3)
+        self.assertTrue(all(p[0]['inline_data']['mime_type']=='application/pdf' for p in parts))
+        saved=await self.client.post('/quiz-results',json={'student_email':'shared@example.com','chapter_id':chapter,'score':4,'total_marks':5,'percentage':80})
+        self.assertEqual(saved.status_code,200,saved.text)
+        history=await self.client.get('/quiz-results',params={'email':'shared@example.com'})
+        self.assertEqual(history.status_code,200,history.text)
+        self.assertTrue(any(r['chapter_id']==chapter and r['percentage']==80 for r in history.json()['results']))
+        foreign=await self.client.post('/ai/generate-study-content',json={'student_id':self.students[A],'chapter_content_id':self.contents[B]})
+        self.assertEqual(foreign.status_code,404,foreign.text)
+
+    async def test_text_learning_content_needs_no_s3_credentials_and_is_class_scoped(self):
+        with patch('main.get_s3_client') as s3, patch('main.gemini_generate_json',new_callable=AsyncMock,return_value={'simple_notes':['Speed']}):
+            generated=await self.client.post('/ai/generate-study-content',json={'student_id':self.students[A],'chapter_content_id':self.contents[A]})
+        self.assertEqual(generated.status_code,200,generated.text)
+        self.assertEqual(generated.json()['resource_count'],0)
+        s3.assert_not_called()
+        with psycopg.connect(ADMIN_URL) as db:
+            apply_rls(db,A)
+            cls=db.execute("INSERT INTO class_master (class_name,section_name,record_status) VALUES ('Other class','A','Active') RETURNING class_id").fetchone()[0]
+            subject=db.execute("INSERT INTO subject_master (class_id,subject_name,record_status) VALUES (%s,'Science','Active') RETURNING subject_id",(cls,)).fetchone()[0]
+            content=db.execute("INSERT INTO chapter_content (subject_id,content_title,full_text_content) VALUES (%s,'Other class','Private chapter') RETURNING chapter_content_id",(subject,)).fetchone()[0]
+        response=await self.client.post('/ai/generate-study-content',json={'student_id':self.students[A],'chapter_content_id':content})
+        self.assertEqual(response.status_code,404,response.text)
+        with psycopg.connect(ADMIN_URL) as db:
+            apply_rls(db,A)
+            chapter=db.execute("INSERT INTO chapter_master (subject_id,chapter_name) VALUES (%s,'Other quiz') RETURNING chapter_id",(subject,)).fetchone()[0]
+            db.execute("INSERT INTO chapter_content (subject_id,chapter_id,content_title,full_text_content) VALUES (%s,%s,'Other quiz','Content')",(subject,chapter))
+        result=await self.client.post('/quiz-results',json={'student_email':'shared@example.com','chapter_id':chapter,'score':1,'total_marks':1,'percentage':100})
+        self.assertEqual(result.status_code,404,result.text)
 
 
 if __name__ == '__main__':
