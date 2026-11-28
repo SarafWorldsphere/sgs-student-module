@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import AppSelect from "../app-select";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
@@ -21,16 +21,19 @@ async function fetchJson(url) {
 export default function StudyMaterialPage() {
   const [classes, setClasses] = useState([]);
   const [subjects, setSubjects] = useState([]);
-  const [chapters, setChapters] = useState([]);
+  const [materialOptions, setMaterialOptions] = useState([]);
   const [selectedClass, setSelectedClass] = useState("");
   const [selectedSubject, setSelectedSubject] = useState("");
-  const [selectedChapter, setSelectedChapter] = useState("");
+  const [selectedMaterial, setSelectedMaterial] = useState("");
   const [studentEmail, setStudentEmail] = useState("");
   const [materials, setMaterials] = useState([]);
   const [previewMaterial, setPreviewMaterial] = useState(null);
   const [loading, setLoading] = useState(false);
   const [loadingSubjects, setLoadingSubjects] = useState(false);
-  const [loadingChapters, setLoadingChapters] = useState(false);
+  const [loadingOptions, setLoadingOptions] = useState(false);
+  const requestVersion = useRef(0);
+
+  useEffect(() => () => { requestVersion.current += 1; }, []);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState("");
 
@@ -64,9 +67,11 @@ export default function StudyMaterialPage() {
   useEffect(() => {
     let cancelled = false;
     setSelectedSubject("");
-    setSelectedChapter("");
+    requestVersion.current += 1;
+    setLoading(false);
+    setSelectedMaterial("");
     setSubjects([]);
-    setChapters([]);
+    setMaterialOptions([]);
     setMaterials([]);
     setPreviewMaterial(null);
     setHasLoaded(false);
@@ -105,8 +110,11 @@ export default function StudyMaterialPage() {
 
   useEffect(() => {
     let cancelled = false;
-    setSelectedChapter("");
-    setChapters([]);
+    requestVersion.current += 1;
+    setLoading(false);
+    setLoadingOptions(false);
+    setSelectedMaterial("");
+    setMaterialOptions([]);
     setMaterials([]);
     setPreviewMaterial(null);
     setHasLoaded(false);
@@ -117,8 +125,8 @@ export default function StudyMaterialPage() {
       };
     }
 
-    async function loadChapters() {
-      setLoadingChapters(true);
+    async function loadMaterialOptions() {
+      setLoadingOptions(true);
       setError("");
       try {
         const params = new URLSearchParams({
@@ -126,22 +134,22 @@ export default function StudyMaterialPage() {
           subject_id: selectedSubject,
           email: studentEmail
         });
-        const data = await fetchJson(`${API_BASE_URL}/chapter-content-list?${params.toString()}`);
+        const data = await fetchJson(`${API_BASE_URL}/study-material-options?${params.toString()}`);
         if (!cancelled) {
-          setChapters(Array.isArray(data.chapters) ? data.chapters : []);
+          setMaterialOptions(Array.isArray(data.materials) ? data.materials : []);
         }
       } catch (loadError) {
         if (!cancelled) {
-          setError(loadError.message || "Unable to load chapters.");
+          setError(loadError.message || "Unable to load study materials.");
         }
       } finally {
         if (!cancelled) {
-          setLoadingChapters(false);
+          setLoadingOptions(false);
         }
       }
     }
 
-    loadChapters();
+    loadMaterialOptions();
     return () => {
       cancelled = true;
     };
@@ -149,11 +157,12 @@ export default function StudyMaterialPage() {
 
   async function handleLoadMaterials(event) {
     event.preventDefault();
-    if (!selectedChapter) {
-      setError("Please select a chapter.");
+    if (!selectedMaterial) {
+      setError("Please select a study material.");
       return;
     }
 
+    const version = ++requestVersion.current;
     setLoading(true);
     setError("");
     setHasLoaded(false);
@@ -162,14 +171,15 @@ export default function StudyMaterialPage() {
 
     try {
       const data = await fetchJson(
-        `${API_BASE_URL}/study-materials?${new URLSearchParams({ chapter_content_id: selectedChapter, email: studentEmail }).toString()}`
+        `${API_BASE_URL}/study-materials?${new URLSearchParams({ file_id: selectedMaterial, subject_id: selectedSubject, email: studentEmail }).toString()}`
       );
+      if (version !== requestVersion.current) return;
       setMaterials(Array.isArray(data.materials) ? data.materials : []);
       setHasLoaded(true);
     } catch (loadError) {
-      setError(loadError.message || "Unable to load study materials.");
+      if (version === requestVersion.current) setError(loadError.message || "Unable to load study materials.");
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current) setLoading(false);
     }
   }
 
@@ -206,33 +216,36 @@ export default function StudyMaterialPage() {
               className="chapter-app-select"
             />
             <AppSelect
-              value={selectedChapter}
-              options={chapters.map((item) => ({
-                value: item.chapter_content_id,
-                label: item.content_title
+              value={selectedMaterial}
+              options={materialOptions.map((item) => ({
+                value: item.file_id,
+                label: `${item.file_name}${item.chapter_name ? ` — ${item.chapter_name}` : ""}`
               }))}
-              ariaLabel="Select chapter"
+              ariaLabel="Select study material"
               onChange={(value) => {
-                setSelectedChapter(value);
+                requestVersion.current += 1;
+                setLoading(false);
+                setError("");
+                setSelectedMaterial(value);
                 setMaterials([]);
                 setPreviewMaterial(null);
                 setHasLoaded(false);
               }}
-              disabled={!selectedSubject || loadingChapters}
-              placeholder={loadingChapters ? "Loading Chapters..." : "Select Chapter..."}
+              disabled={!selectedSubject || loadingOptions || materialOptions.length === 0}
+              placeholder={loadingOptions ? "Loading Materials..." : selectedSubject && !materialOptions.length ? "No materials available" : "Select Study Material..."}
               searchable
               className="chapter-app-select chapter-title-app-select"
             />
-            <button type="submit" disabled={!selectedChapter || loading}>
+            <button type="submit" disabled={!selectedMaterial || loading || loadingOptions}>
               {loading ? "Loading" : "Go"}
             </button>
           </form>
 
           <article className="module-card material-card">
-            <h2>Chapter Content & Study Material</h2>
+            <h2>Study Material</h2>
             {error && <div className="material-status error" role="alert">{error}</div>}
             {!error && hasLoaded && materials.length === 0 && (
-              <div className="material-status">No PDF study material is uploaded for this chapter yet.</div>
+              <div className="material-status">This study material is no longer available. Please refresh the material list.</div>
             )}
             <div className="material-table-wrap">
               <table className="data-table">
@@ -248,9 +261,9 @@ export default function StudyMaterialPage() {
                 <tbody>
                   {materials.map((material) => (
                     <tr key={material.file_id}>
-                      <td><span className="file-badge pdf">PDF</span></td>
+                      <td><span className="file-badge pdf">{material.content_type}</span></td>
                       <td>{material.content_title}</td>
-                      <td>PDF study material for the selected chapter.</td>
+                      <td>Faculty-uploaded study material for the selected subject.</td>
                       <td>{material.file_name}</td>
                       <td>
                         <div className="material-actions">
@@ -270,7 +283,7 @@ export default function StudyMaterialPage() {
                   ))}
                   {!hasLoaded && materials.length === 0 && (
                     <tr>
-                      <td colSpan="5">Select class, subject and chapter, then click Go.</td>
+                      <td colSpan="5">Select a subject and study material, then click Go.</td>
                     </tr>
                   )}
                 </tbody>
@@ -283,7 +296,7 @@ export default function StudyMaterialPage() {
               <div className="card-title-row">
                 <h2>{previewMaterial.content_title}</h2>
                 <div className="pdf-view-actions">
-                  <a className="soft-button" href={previewMaterial.download_url}>Download PDF</a>
+                  <a className="soft-button" href={previewMaterial.download_url}>Download File</a>
                   <button className="soft-button" type="button" onClick={() => setPreviewMaterial(null)}>
                     Close
                   </button>
@@ -292,7 +305,7 @@ export default function StudyMaterialPage() {
               <iframe
                 className="pdf-document-frame"
                 src={previewMaterial.view_url}
-                title={`${previewMaterial.content_title} PDF`}
+                title={`${previewMaterial.content_title} preview`}
               />
             </article>
           )}

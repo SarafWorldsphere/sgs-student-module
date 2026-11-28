@@ -111,6 +111,8 @@ function Avatar() {
 
 function useCurrentStudent() {
   const [student, setStudent] = useState(null);
+  const [accessDenied, setAccessDenied] = useState("");
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,6 +131,10 @@ function useCurrentStudent() {
         });
         const data = await response.json().catch(() => ({}));
 
+        if (!cancelled && response.status === 403) {
+          setAccessDenied(data.detail || "You are not authorized to access the Student dashboard. Please contact your school administrator.");
+        }
+
         if (!cancelled && response.ok) {
           setStudent(data.student || null);
         }
@@ -136,6 +142,8 @@ function useCurrentStudent() {
         if (!cancelled) {
           setStudent(null);
         }
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     }
 
@@ -146,7 +154,7 @@ function useCurrentStudent() {
     };
   }, []);
 
-  return student;
+  return { student, accessDenied, loading };
 }
 
 export default function DashboardShell({ children }) {
@@ -167,7 +175,7 @@ function DashboardShellFrame({ children }) {
   const pathname = usePathname();
   const currentPath = withoutBasePath(pathname);
   const { language, languageOptions, setLanguage } = useLanguage();
-  const student = useCurrentStudent();
+  const { student, accessDenied, loading } = useCurrentStudent();
   const [showLogoutConfirmation, setShowLogoutConfirmation] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -222,6 +230,15 @@ function DashboardShellFrame({ children }) {
       window.removeEventListener("keydown", closeOnEscape);
     };
   }, [isMobileMenuOpen]);
+
+  if (loading) return <main aria-busy="true">Loading Student profile...</main>;
+  if (accessDenied || !student) {
+    return <main role="alert" style={{ padding: "2rem" }}>
+      <h1>{accessDenied ? "Access Denied" : "Unable to load Student profile"}</h1>
+      <p>{accessDenied || "Please sign in again or try again later."}</p>
+      <button type="button" onClick={handleLogout}>Go Back to Login</button>
+    </main>;
+  }
 
   return (
     <main className="app-shell">

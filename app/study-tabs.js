@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import * as Accordion from "@radix-ui/react-accordion";
 import { withoutBasePath } from "./base-path";
@@ -78,14 +79,25 @@ function PanelIcon({ name }) {
 export default function StudyTabs({ onAssessmentViewChange, onAssignmentViewChange }) {
   const pathname = usePathname();
   const currentPath = withoutBasePath(pathname);
-  const activeIndex = studyTabs.findIndex((tab) => currentPath === tab.href || currentPath.startsWith(`${tab.href}/`));
+  const activeIndex = studyTabs.findIndex((tab) =>
+    [tab.href, ...tab.rows.map(([, href]) => href.split("?")[0])].some(
+      (href) => currentPath === href || currentPath.startsWith(`${href}/`)
+    )
+  );
   const activePanel = activeIndex >= 0 ? `panel-${activeIndex}` : "";
+  const [openPanel, setOpenPanel] = useState(activePanel);
+
+  useEffect(() => {
+    setOpenPanel(activePanel);
+  }, [activePanel, currentPath]);
+
   return (
     <Accordion.Root
       className="content-grid study-tab-strip"
       type="single"
       collapsible
-      value={activePanel}
+      value={openPanel}
+      onValueChange={setOpenPanel}
       aria-label="Study modules"
     >
       {studyTabs.map((tab, index) => (

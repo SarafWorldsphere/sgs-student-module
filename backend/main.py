@@ -31,6 +31,7 @@ from ai_learning_path_service import classify_performance, classify_reader, get_
 from student_analysis import create_student_analysis_router
 from student_timetable import create_student_timetable_router
 from notification_order import newest_notifications
+from student_access import require_student_identifiers
 from utils.ai_tracker import log_ai_usage
 
 
@@ -292,6 +293,7 @@ async def fetch_current_student_record(student_email: str | None = None) -> dict
         detail = "No active student found for the logged-in email or phone number." if student_email else "No active student found."
         raise HTTPException(status_code=404, detail=detail)
 
+    require_student_identifiers(student, str(current_school().tenant_id))
     return student
 
 
@@ -587,20 +589,34 @@ async def get_current_assignments(
                         a.subject_id,
                         r.assignment_result_id,
                         r.status AS submission_status,
-                        r.marks_obtained,
-                        r.total_marks,
-                        r.percentage,
+                        grading.marks_obtained,
+                        grading.total_marks,
+                        CASE WHEN grading.total_marks > 0
+                             THEN ROUND(grading.marks_obtained * 100 / grading.total_marks, 2)
+                             ELSE NULL END AS percentage,
                         r.submitted_at,
                         r.submitted_file_name,
                         r.submitted_file_size
                     FROM assignment_master a
-                    LEFT JOIN assignment_results r
-                      ON r.assignment_id = a.assignment_id
-                     AND r.student_id = %s
-                     AND COALESCE(r.record_status, 'ACTIVE') = 'ACTIVE'
+                    LEFT JOIN LATERAL (
+                        SELECT result.* FROM assignment_results result
+                        WHERE result.assignment_id = a.assignment_id
+                          AND result.student_id = %s
+                          AND LOWER(COALESCE(result.record_status, 'Active')) = 'active'
+                        ORDER BY result.submitted_at DESC NULLS LAST, result.assignment_result_id DESC
+                        LIMIT 1
+                    ) r ON true
+                    LEFT JOIN LATERAL (
+                        SELECT NULLIF(to_jsonb(r)->>'marks_obtained', '')::numeric AS marks_obtained,
+                               NULLIF(to_jsonb(r)->>'total_marks', '')::numeric AS total_marks
+                    ) grading ON true
                     WHERE a.class_id = %s
-                      AND COALESCE(a.record_status, 'Active') = 'Active'
-                    ORDER BY a.due_date ASC NULLS LAST, a.assignment_id DESC
+                      AND LOWER(COALESCE(a.record_status, 'Active')) = 'active'
+                      AND (r.assignment_result_id IS NOT NULL OR NOT EXISTS (
+                          SELECT 1 FROM assignment_results target
+                          WHERE target.assignment_id = a.assignment_id
+                      ))
+                    ORDER BY a.created_datetime DESC NULLS LAST, a.assignment_id DESC
                     """,
                     (student_id, class_id),
                 )
@@ -706,14 +722,22 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     """
-                    SELECT assignment_id, assignment_title, due_date, subject_id
-                    FROM assignment_master
-                    WHERE assignment_id = %s
-                      AND (%s::bigint IS NULL OR class_id = %s)
-                      AND COALESCE(record_status, 'Active') = 'Active'
+                    SELECT a.assignment_id, a.assignment_title, a.due_date, a.subject_id
+                    FROM assignment_master a
+                    WHERE a.assignment_id = %s
+                      AND a.class_id = %s
+                      AND LOWER(COALESCE(a.record_status, 'Active')) = 'active'
+                      AND (EXISTS (
+                          SELECT 1 FROM assignment_results target
+                          WHERE target.assignment_id = a.assignment_id AND target.student_id = %s
+                            AND LOWER(COALESCE(target.record_status, 'Active')) = 'active'
+                      ) OR NOT EXISTS (
+                          SELECT 1 FROM assignment_results target
+                          WHERE target.assignment_id = a.assignment_id
+                      ))
                     LIMIT 1;
                     """,
-                    (payload.assignment_id, student["class_id"], student["class_id"]),
+                    (payload.assignment_id, student["class_id"], student["student_id"]),
                 )
                 assignment = await cursor.fetchone()
                 if assignment is None:
@@ -725,7 +749,8 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                     FROM assignment_results
                     WHERE assignment_id = %s
                       AND student_id = %s
-                      AND COALESCE(record_status, 'ACTIVE') = 'ACTIVE'
+                      AND LOWER(COALESCE(record_status, 'Active')) = 'active'
+                    ORDER BY submitted_at DESC NULLS LAST, assignment_result_id DESC
                     LIMIT 1;
                     """,
                     (payload.assignment_id, student["student_id"]),
@@ -936,11 +961,45 @@ async def get_chapter_content_list(
     return {"chapters": chapters}
 
 
-@app.get("/study-materials")
-async def get_study_materials(
-    chapter_content_id: int = Query(..., ge=1),
+@app.get("/study-material-options")
+async def get_study_material_options(
+    subject_id: int = Query(..., ge=1),
     email: str = Query(..., min_length=3, max_length=150),
 ):
+    student = await fetch_student_with_class(email)
+    query = """
+        SELECT metadata.file_id, metadata.file_name AS content_title,
+               metadata.file_name, metadata.created_at,
+               chapter.chapter_id, chapter.chapter_name
+        FROM file_storage_metadata metadata
+        JOIN chapter_master chapter ON chapter.chapter_id = metadata.entity_id
+        JOIN subject_master subject ON subject.subject_id = chapter.subject_id
+        WHERE UPPER(BTRIM(metadata.entity_type)) = %s
+          AND subject.subject_id = %s AND subject.class_id = %s
+          AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
+        ORDER BY metadata.created_at DESC NULLS LAST, metadata.file_id DESC
+    """
+    try:
+        async with get_connection() as connection:
+            async with connection.cursor(row_factory=dict_row) as cursor:
+                await cursor.execute(query, (STUDY_MATERIAL_ENTITY_TYPE, subject_id, student['class_id']))
+                rows = await cursor.fetchall()
+    except psycopg.Error as error:
+        raise HTTPException(status_code=500, detail="Unable to fetch study materials.") from error
+    return {"materials": rows}
+
+
+@app.get("/study-materials")
+async def get_study_materials(
+    chapter_content_id: int | None = Query(default=None, ge=1),
+    email: str = Query(..., min_length=3, max_length=150),
+    file_id: int | None = Query(default=None, ge=1),
+    subject_id: int | None = Query(default=None, ge=1),
+):
+    if file_id is None and chapter_content_id is None:
+        raise HTTPException(status_code=422, detail="Select a study material.")
+    if file_id is not None and subject_id is None:
+        raise HTTPException(status_code=422, detail="Select a subject.")
     student = await fetch_student_with_class(email)
     query = """
         SELECT
@@ -961,12 +1020,30 @@ async def get_study_materials(
         ORDER BY metadata.created_at DESC NULLS LAST, metadata.file_id DESC;
     """
 
+    params = (STUDY_MATERIAL_ENTITY_TYPE, chapter_content_id, student["class_id"])
+    if file_id is not None:
+        # Faculty uploads are linked to chapter_master, not necessarily to a
+        # chapter_content row. Read the actual file once, scoped to its subject.
+        query = """
+            SELECT metadata.file_id, metadata.file_name, metadata.file_url,
+                   metadata.created_at, chapter.chapter_id,
+                   metadata.file_name AS content_title
+            FROM file_storage_metadata metadata
+            JOIN chapter_master chapter ON chapter.chapter_id = metadata.entity_id
+            JOIN subject_master subject ON subject.subject_id = chapter.subject_id
+            WHERE UPPER(BTRIM(metadata.entity_type)) = %s
+              AND metadata.file_id = %s
+              AND subject.subject_id = %s AND subject.class_id = %s
+              AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
+        """
+        params = (STUDY_MATERIAL_ENTITY_TYPE, file_id, subject_id, student["class_id"])
+
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     query,
-                    (STUDY_MATERIAL_ENTITY_TYPE, chapter_content_id, student["class_id"]),
+                    params,
                 )
                 rows = await cursor.fetchall()
     except psycopg.errors.UndefinedTable as error:
@@ -990,7 +1067,7 @@ async def get_study_materials(
                     "chapter_id": row["chapter_id"],
                     "content_title": row["content_title"],
                     "file_name": row["file_name"],
-                    "content_type": "PDF",
+                    "content_type": (Path(row["file_name"]).suffix.lstrip('.').upper() or "FILE"),
                     "view_url": view_url,
                     "download_url": download_url,
                     "created_at": row["created_at"],
