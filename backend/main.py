@@ -659,8 +659,8 @@ async def get_current_assignments(
         raise HTTPException(status_code=500, detail="Unable to fetch assignments.") from error
 
     attachments_by_assignment: dict[int, list[dict]] = {}
-    try:
-        for attachment in attachment_rows:
+    for attachment in attachment_rows:
+        try:
             view_url, download_url = await run_in_threadpool(create_material_urls,
                 attachment["file_url"],
                 attachment["file_name"],
@@ -674,10 +674,18 @@ async def get_current_assignments(
                     "created_at": attachment["created_at"],
                 }
             )
-    except ValueError as error:
-        raise HTTPException(status_code=500, detail=str(error)) from error
-    except (BotoCoreError, ClientError) as error:
-        raise HTTPException(status_code=502, detail="Unable to create assignment attachment links.") from error
+        except ValueError as error:
+            # Never sign a cross-tenant or malformed object key. A bad legacy
+            # attachment must not prevent the student's other assignments from
+            # loading, so omit only that attachment and retain the assignment.
+            logger.warning(
+                "Skipping invalid assignment attachment %s for assignment %s: %s",
+                attachment.get("file_id"),
+                attachment.get("assignment_id"),
+                error,
+            )
+        except (BotoCoreError, ClientError) as error:
+            raise HTTPException(status_code=502, detail="Unable to create assignment attachment links.") from error
 
     normalized_assignments = []
     for index, assignment in enumerate(assignments, start=1):

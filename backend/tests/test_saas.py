@@ -285,6 +285,23 @@ class RealTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
             refused=await self.client.post('/assignments/submit',json={**payload,'assignment_id':ids[name]})
             self.assertEqual(refused.status_code,404,refused.text)
 
+    async def test_invalid_assignment_attachment_is_omitted_without_hiding_assignment(self):
+        with psycopg.connect(ADMIN_URL) as c:
+            apply_rls(c,A)
+            assignment_id=c.execute(
+                "insert into assignment_master (class_id,subject_id,assignment_title,record_status) values (%s,%s,'Legacy attachment','Active') returning assignment_id",
+                (self.classes[A],self.subjects[A]),
+            ).fetchone()[0]
+            c.execute(
+                "insert into file_storage_metadata (entity_type,entity_id,file_name,file_url,record_status) values ('ASSIGNMENT_ATTACHMENT',%s,'legacy.pdf','s3://test/wrong-tenant/legacy.pdf','Active')",
+                (assignment_id,),
+            )
+        with patch.object(main,'create_material_urls',side_effect=ValueError('object key is outside this school')):
+            response=await self.client.get('/assignments/current',params={'email':'shared@example.com'})
+        self.assertEqual(response.status_code,200,response.text)
+        assignment=next(row for row in response.json()['assignments'] if row['assignment_id']==assignment_id)
+        self.assertEqual(assignment['attachments'],[])
+
 
 if __name__ == '__main__':
     unittest.main()
