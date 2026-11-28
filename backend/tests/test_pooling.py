@@ -223,12 +223,22 @@ class ApiRegressionTests(unittest.TestCase):
         self.pool.close.assert_awaited_once()
 
     def test_current_student_route(self):
-        student = {'student_id': 1, 'class_id': 8, 'full_name': 'Demo', 'student_email': 'test@example.com'}
+        student = {'student_id': 1, 'class_id': 8, 'full_name': 'Demo', 'student_email': 'test@example.com',
+                   'roll_no': '1', 'admission_no': 'TEST-1'}
         self.pool.conn.fetchone.return_value = student
         with TestClient(main.app, base_url='http://sgs.localhost') as client:
             response = client.get('/students/current', params={'email': 'test@example.com'})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['student'], student)
+
+    def test_current_student_without_identifiers_is_forbidden(self):
+        sss = School('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'sss-test', 'active', 'rls', {})
+        set_school_lookup(lambda host: sss if host == 'sss.localhost' else None)
+        self.pool.conn.fetchone.return_value = {'student_id': 1, 'class_id': 8, 'full_name': 'Demo'}
+        with TestClient(main.app, base_url='http://sss.localhost') as client:
+            response = client.get('/students/current', params={'email': 'test@example.com'})
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('not authorized', response.json()['detail'])
 
     def test_student_analysis_factory_stays_synchronous(self):
         self.pool.conn.fetchone.return_value = {'student_id': 1, 'full_name': 'Demo', 'student_email': 'test@example.com',

@@ -221,7 +221,6 @@ export default function AssignmentsPage() {
     }
   }
 
-  const assignmentsWithMaterials = assignments.filter((assignment) => assignment.attachments?.length);
   const submittedAssignments = assignments.filter((assignment) => assignment.submitted_at || assignment.submitted_file_name);
 
   function changeView(view) {
@@ -285,7 +284,7 @@ export default function AssignmentsPage() {
             <article className="module-card assignment-list-card">
               <div className="card-title-row">
                 <h2>Assignment Materials</h2>
-                <span className="status-pill">{assignmentsWithMaterials.length}</span>
+                <span className="status-pill">{assignments.length}</span>
               </div>
               <table className="data-table">
                 <thead><tr><th>Assignment</th><th>Action</th></tr></thead>

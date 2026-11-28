@@ -6,31 +6,13 @@ import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
 import DashboardShell from "../dashboard-shell";
 import StudyTabs from "../study-tabs";
+import { createTranslatorSpeech, translatorLanguages } from "../translator-speech";
 
 const API_BASE_URL = getApiBaseUrl();
 
-const languages = [
-  "English",
-  "Hindi",
-  "Telugu",
-  "Tamil",
-  "Marathi",
-  "Gujarati",
-  "Kannada",
-  "Bengali"
-];
+const languages = translatorLanguages;
 
 const sampleText = "Democracy means that people choose their representatives through regular elections.";
-const speechLanguages = {
-  English: "en-IN",
-  Hindi: "hi-IN",
-  Telugu: "te-IN",
-  Tamil: "ta-IN",
-  Marathi: "mr-IN",
-  Gujarati: "gu-IN",
-  Kannada: "kn-IN",
-  Bengali: "bn-IN"
-};
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
   const controller = new AbortController();
@@ -47,7 +29,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
 }
 
 export default function AiTranslatorPage() {
-  const [sourceLanguage, setSourceLanguage] = useState("Auto Detect");
+  const [sourceLanguage, setSourceLanguage] = useState("English");
   const [targetLanguage, setTargetLanguage] = useState("Hindi");
   const [text, setText] = useState(sampleText);
   const [translatedText, setTranslatedText] = useState("");
@@ -55,26 +37,27 @@ export default function AiTranslatorPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const speechChunksRef = useRef([]);
-  const speechIndexRef = useRef(0);
+  const speechRef = useRef(null);
 
   useEffect(() => {
+    if ("speechSynthesis" in window && "SpeechSynthesisUtterance" in window) {
+      speechRef.current = createTranslatorSpeech({
+        synth: window.speechSynthesis,
+        createUtterance: (value) => new window.SpeechSynthesisUtterance(value),
+        onStatus: setStatus,
+        onError: setError,
+        onSpeaking: setIsSpeaking,
+      });
+      window.speechSynthesis.getVoices();
+    }
     return () => {
-      if ("speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
-      speechChunksRef.current = [];
-      speechIndexRef.current = 0;
+      speechRef.current?.cancel();
+      speechRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-    speechChunksRef.current = [];
-    speechIndexRef.current = 0;
-    setIsSpeaking(false);
+    speechRef.current?.cancel();
   }, [translatedText, targetLanguage]);
 
   async function handleTranslate() {
@@ -97,7 +80,7 @@ export default function AiTranslatorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: trimmedText,
-          source_language: sourceLanguage === "Auto Detect" ? null : sourceLanguage,
+          source_language: sourceLanguage,
           target_language: targetLanguage,
           user_email: userEmail
         })
@@ -146,57 +129,16 @@ export default function AiTranslatorPage() {
     }
   }
 
-  function speakChunk(index) {
-    if (index >= speechChunksRef.current.length) {
-      setIsSpeaking(false);
-      setStatus("Reading completed.");
-      return;
-    }
-
-    speechIndexRef.current = index;
-    const languageCode = speechLanguages[targetLanguage] || "en-IN";
-    const utterance = new SpeechSynthesisUtterance(speechChunksRef.current[index]);
-    const voices = window.speechSynthesis.getVoices();
-    const languagePrefix = languageCode.split("-")[0].toLowerCase();
-    const matchingVoice = voices.find((voice) => voice.lang.toLowerCase() === languageCode.toLowerCase())
-      || voices.find((voice) => voice.lang.toLowerCase().startsWith(languagePrefix));
-
-    utterance.lang = languageCode;
-    utterance.rate = 0.92;
-    if (matchingVoice) utterance.voice = matchingVoice;
-    utterance.onend = () => speakChunk(index + 1);
-    utterance.onerror = (event) => {
-      if (event.error !== "canceled" && event.error !== "interrupted") {
-        setError(`Unable to read ${targetLanguage} text with the available browser voice.`);
-      }
-      setIsSpeaking(false);
-    };
-    window.speechSynthesis.speak(utterance);
-  }
-
   function handleSpeak() {
-    if (!translatedText || !("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
+    if (!translatedText || !speechRef.current) {
       setError("Text to voice is not supported in this browser.");
       return;
     }
-
-    window.speechSynthesis.cancel();
-    speechChunksRef.current = translatedText.match(/[\s\S]{1,180}(?:\s|$)/g)?.map((chunk) => chunk.trim()).filter(Boolean)
-      || [translatedText];
-    speechIndexRef.current = 0;
-    setError("");
-    setStatus(`Reading translated text in ${targetLanguage}...`);
-    setIsSpeaking(true);
-    window.setTimeout(() => speakChunk(0), 0);
+    speechRef.current.start(translatedText, targetLanguage);
   }
 
   function handleStopSpeech() {
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-    speechChunksRef.current = [];
-    speechIndexRef.current = 0;
-    setIsSpeaking(false);
+    speechRef.current?.cancel();
     setStatus("Reading stopped.");
   }
 
@@ -221,10 +163,7 @@ export default function AiTranslatorPage() {
                     <span>Source</span>
                     <AppSelect
                       value={sourceLanguage}
-                      options={[
-                        { value: "Auto Detect", label: "Auto Detect" },
-                        ...languages.map((language) => ({ value: language, label: language }))
-                      ]}
+                      options={languages.map((language) => ({ value: language, label: language }))}
                       onChange={setSourceLanguage}
                       ariaLabel="Select source language"
                       searchable
@@ -235,7 +174,13 @@ export default function AiTranslatorPage() {
                     <AppSelect
                       value={targetLanguage}
                       options={languages.map((language) => ({ value: language, label: language }))}
-                      onChange={setTargetLanguage}
+                      onChange={(value) => {
+                        speechRef.current?.cancel();
+                        setTargetLanguage(value);
+                        setTranslatedText("");
+                        setStatus("");
+                        setError("");
+                      }}
                       ariaLabel="Select target language"
                       searchable
                     />

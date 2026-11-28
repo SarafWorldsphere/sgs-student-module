@@ -150,6 +150,34 @@ class RealTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(response.json()['student']['full_name'],name)
 
+    async def test_subject_material_picker_reads_uploads_without_chapter_content(self):
+        with psycopg.connect(ADMIN_URL) as c:
+            apply_rls(c, A)
+            chapter = c.execute("INSERT INTO chapter_master (subject_id,chapter_no,chapter_name,record_status) VALUES (%s,99,'Uploads only','Active') RETURNING chapter_id", (self.subjects[A],)).fetchone()[0]
+            ids = []
+            for name, status in [('Teacher notes.pdf','Active'), ('Practice.docx','Active'), ('Old notes.pdf','Inactive')]:
+                ids.append(c.execute("INSERT INTO file_storage_metadata (entity_type,entity_id,file_name,file_url,record_status,created_at) VALUES ('CHAPTER_STUDY_MATERIAL',%s,%s,%s,%s,now()) RETURNING file_id", (chapter,name,f's3://test/{A}/{name}',status)).fetchone()[0])
+        params = {'subject_id': self.subjects[A], 'email': 'shared@example.com'}
+        result = await self.client.get('/study-material-options', params=params)
+        self.assertEqual(result.status_code,200,result.text)
+        listed = {r['file_id'] for r in result.json()['materials']}
+        self.assertTrue(set(ids[:2]) <= listed)
+        self.assertNotIn(ids[2], listed)
+        with patch.object(main, 'create_material_urls', return_value=('https://example.test/view','https://example.test/download')):
+            detail = await self.client.get('/study-materials',params={**params,'file_id':ids[1]})
+            self.assertEqual(detail.status_code,200,detail.text)
+            self.assertEqual(detail.json()['materials'][0]['file_name'],'Practice.docx')
+            self.assertEqual(detail.json()['materials'][0]['content_type'],'DOCX')
+            hidden = await self.client.get('/study-materials',params={**params,'file_id':ids[2]})
+            self.assertEqual(hidden.json()['materials'],[])
+            wrong_subject = await self.client.get('/study-materials',params={**params,'subject_id':self.subjects[B],'file_id':ids[0]})
+            self.assertEqual(wrong_subject.json()['materials'],[])
+            other_school = await self.client.get('/study-materials',params={**params,'file_id':ids[0]},headers={'host':'sss.localhost'})
+            self.assertEqual(other_school.json()['materials'],[])
+        inaccessible = await self.client.get('/study-material-options',params={**params,'subject_id':self.subjects[B]})
+        self.assertEqual(inaccessible.json()['materials'],[])
+        self.assertEqual((await self.client.get('/study-materials',params={'file_id':ids[0],'email':'shared@example.com'})).status_code,422)
+
     async def test_concurrent_school_requests_do_not_cross(self):
         async def request(host, expected):
             r=await self.client.get('/students/current',params={'email':'shared@example.com'},headers={'host':host})
@@ -166,7 +194,9 @@ class RealTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
             async with database.database_connection() as c:
                 for operation in [c.commit,c.rollback]:
                     await operation()
-                    rows=await (await c.execute('SELECT full_name FROM student_master')).fetchall()
+                    # Other feature tests may seed additional accounts. Check
+                    # visibility of both tenant fixtures, not the whole DB size.
+                    rows=await (await c.execute('SELECT full_name FROM student_master WHERE student_id IN (%s,%s)', (self.students[A], self.students[B]))).fetchall()
                     self.assertEqual([r[0] for r in rows],['SGS Student'])
 
     async def test_cross_school_update_and_insert_fail(self):
@@ -212,6 +242,48 @@ class RealTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
         body['assignment_id']=self.assignments[B]
         response=await self.client.post('/assignments/submit',json=body)
         self.assertEqual(response.status_code,404,response.text)
+
+    async def test_faculty_assignments_reach_only_recipients_with_attachments(self):
+        with psycopg.connect(ADMIN_URL) as c:
+            apply_rls(c,A)
+            peer=c.execute("insert into student_master (full_name,class_id,section,roll_no,admission_no,record_status) values ('Assignment peer',%s,'A','99',%s,'Active') returning student_id",(self.classes[A],f'peer-{self.classes[A]}')).fetchone()[0]
+            ids={}
+            for title, status, recipient, offset in [
+                ('Newest faculty assignment','Active',self.students[A],2),
+                ('Earlier faculty assignment','Active',self.students[A],1),
+                ('Another student only','Active',peer,3),
+                ('Deleted faculty assignment','Inactive',self.students[A],4),
+                ('Withdrawn recipient','Active',self.students[A],5),
+            ]:
+                aid=c.execute("insert into assignment_master (class_id,subject_id,assignment_title,assignment_text,due_date,created_datetime,record_status) values (%s,%s,%s,'Read the worksheet',current_date,now()+(%s * interval '1 second'),%s) returning assignment_id",(self.classes[A],self.subjects[A],title,offset,status)).fetchone()[0]
+                ids[title]=aid
+                c.execute("insert into assignment_results (assignment_id,student_id,assignment_title,status,record_status,created_datetime) values (%s,%s,%s,'assigned',%s,now())",(aid,recipient,title,'Inactive' if title=='Withdrawn recipient' else 'Active'))
+            for name,status in [('Worksheet.pdf','Active'),('Deleted worksheet.pdf','Inactive')]:
+                c.execute("insert into file_storage_metadata (entity_type,entity_id,file_name,file_url,record_status,created_at) values ('ASSIGNMENT_ATTACHMENT',%s,%s,%s,%s,now())",(ids['Newest faculty assignment'],name,f's3://test/{A}/{name}',status))
+        with patch.object(main,'create_material_urls',return_value=('https://example.test/view','https://example.test/download')):
+            response=await self.client.get('/assignments/current',params={'email':'shared@example.com'})
+            self.assertEqual(response.status_code,200,response.text)
+            rows=response.json()['assignments']; by_id={r['assignment_id']:r for r in rows}
+            newest=by_id[ids['Newest faculty assignment']]
+            self.assertEqual(newest['status'],'assigned')
+            self.assertEqual([a['file_name'] for a in newest['attachments']],['Worksheet.pdf'])
+            self.assertEqual(newest['attachments'][0]['download_url'],'https://example.test/download')
+            self.assertLess([r['assignment_id'] for r in rows].index(ids['Newest faculty assignment']),[r['assignment_id'] for r in rows].index(ids['Earlier faculty assignment']))
+            for name in ['Another student only','Deleted faculty assignment','Withdrawn recipient']:
+                self.assertNotIn(ids[name],by_id)
+            other=await self.client.get('/assignments/current',params={'email':'shared@example.com'},headers={'host':'sss.localhost'})
+            self.assertTrue(set(ids.values()).isdisjoint(r['assignment_id'] for r in other.json()['assignments']))
+        payload={'assignment_id':ids['Newest faculty assignment'],'student_email':'shared@example.com','file_name':'answer.txt','file_type':'text/plain','file_size':5,'file_content_base64':'SGVsbG8='}
+        for _ in range(2):
+            submitted=await self.client.post('/assignments/submit',json=payload)
+            self.assertEqual(submitted.status_code,200,submitted.text)
+        with psycopg.connect(ADMIN_URL) as c:
+            apply_rls(c,A)
+            saved=c.execute('select submitted_file_content from assignment_results where assignment_id=%s and student_id=%s',(ids['Newest faculty assignment'],self.students[A])).fetchall()
+            self.assertEqual(len(saved),1); self.assertEqual(bytes(saved[0][0]),b'Hello')
+        for name in ['Another student only','Withdrawn recipient']:
+            refused=await self.client.post('/assignments/submit',json={**payload,'assignment_id':ids[name]})
+            self.assertEqual(refused.status_code,404,refused.text)
 
 
 if __name__ == '__main__':
