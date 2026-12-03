@@ -78,14 +78,20 @@ function PanelIcon({ name }) {
 export default function StudyTabs({ onAssessmentViewChange, onAssignmentViewChange }) {
   const pathname = usePathname();
   const currentPath = withoutBasePath(pathname);
-  const activeIndex = studyTabs.findIndex((tab) => currentPath === tab.href || currentPath.startsWith(`${tab.href}/`));
+  const activeIndex = studyTabs.findIndex((tab) =>
+    tab.rows.some(([, href]) => {
+      const route = href.split("?")[0];
+      return currentPath === route || currentPath.startsWith(`${route}/`);
+    })
+  );
   const activePanel = activeIndex >= 0 ? `panel-${activeIndex}` : "";
   return (
     <Accordion.Root
+      key={currentPath}
       className="content-grid study-tab-strip"
       type="single"
       collapsible
-      value={activePanel}
+      defaultValue={activePanel}
       aria-label="Study modules"
     >
       {studyTabs.map((tab, index) => (
