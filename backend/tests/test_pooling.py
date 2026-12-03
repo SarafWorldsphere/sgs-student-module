@@ -209,8 +209,16 @@ class ApiRegressionTests(unittest.TestCase):
     def test_current_student_route(self):
         student = {'student_id': 1, 'class_id': 8, 'full_name': 'Demo', 'student_email': 'test@example.com'}
         self.pool.conn.fetchone.return_value = student
-        with TestClient(main.app) as client:
-            response = client.get('/students/current', params={'email': 'test@example.com'})
+        with patch('main.verify_student_session', return_value='test@example.com') as verify:
+            with TestClient(main.app) as client:
+                self.assertEqual(client.get('/students/current').status_code, 401)
+                response = client.get(
+                    '/students/current',
+                    params={'email': 'different@example.com'},
+                    headers={'Cookie': 'authjs.session-token=test-session'},
+                )
+            verify.assert_called_once_with('authjs.session-token=test-session')
+        self.assertEqual(self.pool.conn.execute.await_args.args[1], ('test@example.com',) * 3)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['student'], student)
 

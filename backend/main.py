@@ -9,14 +9,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import psycopg
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request as IncomingRequest
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
@@ -530,12 +530,56 @@ async def database_health_check():
     return {"status": "ok", "database": "connected"}
 
 
-@app.get("/students/current")
-async def get_current_student(
-    email: str | None = Query(default=None, min_length=3, max_length=150),
-):
+class SessionRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def verify_student_session(cookie: str) -> str:
+    session_url = os.getenv("STUDENT_LOGIN_SESSION_URL", "").strip()
+    parsed_url = urlparse(session_url)
+    is_local = parsed_url.hostname in {"localhost", "127.0.0.1"}
+    if not parsed_url.hostname or parsed_url.path != "/api/auth/session" or (
+        parsed_url.scheme != "https" and not (is_local and parsed_url.scheme == "http")
+    ):
+        raise HTTPException(status_code=503, detail="Student session verification is not configured.")
+
     try:
-        student = await fetch_current_student_record(email)
+        request = Request(session_url, headers={"Cookie": cookie, "Accept": "application/json"})
+        with build_opener(SessionRedirectHandler()).open(request, timeout=5) as response:
+            session = json.load(response)
+    except HTTPError as error:
+        if error.code in {401, 403}:
+            raise HTTPException(status_code=401, detail="Student sign-in is required.") from error
+        raise HTTPException(status_code=503, detail="Unable to verify the login session.") from error
+    except (URLError, OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Unable to verify the login session.") from error
+
+    user = session.get("user") if isinstance(session, dict) else None
+    if not isinstance(user, dict):
+        raise HTTPException(status_code=401, detail="Student sign-in is required.")
+
+    phone = user.get("phone")
+    if isinstance(phone, str) and phone.strip():
+        if user.get("role") != "Student":
+            raise HTTPException(status_code=403, detail="Student access is required.")
+        return phone.strip()
+
+    email = user.get("email")
+    if not isinstance(email, str) or not email.strip():
+        raise HTTPException(status_code=401, detail="Student sign-in is required.")
+    return email.strip()
+
+
+@app.get("/students/current")
+async def get_current_student(request: IncomingRequest):
+    cookie = request.headers.get("cookie")
+    if not cookie:
+        raise HTTPException(status_code=401, detail="Student sign-in is required.")
+    identity = await run_in_threadpool(verify_student_session, cookie)
+
+    try:
+        student = await fetch_current_student_record(identity)
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
             status_code=500,
