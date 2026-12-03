@@ -123,8 +123,7 @@ function useCurrentStudent() {
           throw new Error("Logged-in student identity is unavailable.");
         }
 
-        const params = new URLSearchParams({ email });
-        const response = await fetch(`${API_BASE_URL}/students/current?${params.toString()}`, {
+        const response = await fetch(`${API_BASE_URL}/students/current`, {
           credentials: "include"
         });
         const data = await response.json().catch(() => ({}));
