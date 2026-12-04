@@ -27,10 +27,13 @@ from starlette.concurrency import run_in_threadpool
 from database import initialize_database_pool, close_database_pool, database_connection
 
 from ai_learning_path_service import classify_reader, get_learning_path_generator
-from student_analysis import create_student_analysis_router
+from student_analysis import (
+    LEARNING_TEST_CATEGORIES, create_student_analysis_router, fetch_analysis_rows,
+    summarize_learning_performance,
+)
 from student_timetable import create_student_timetable_router
-from performance_summary import CATEGORIES, calculate_marks_summary
 from notification_order import newest_notifications
+from mock_attempt import create_attempt, read_attempt, signing_key
 from utils.ai_tracker import log_ai_usage
 
 
@@ -110,7 +113,11 @@ class QuizGenerationInput(BaseModel):
 
 class MockTestGenerationInput(BaseModel):
     chapter_id: int = Field(..., ge=1)
-    user_email: str = Field(..., min_length=3, max_length=150)
+
+
+class MockTestResultInput(BaseModel):
+    attempt_token: str = Field(min_length=1, max_length=4096)
+    answers: list[int | None] = Field(min_length=5, max_length=5)
 
 
 class QuizResultInput(BaseModel):
@@ -314,7 +321,6 @@ async def fetch_student_email(student_id: int) -> str | None:
         return None
 
 
-app.include_router(create_student_analysis_router(get_connection, fetch_current_student_record))
 app.include_router(create_student_timetable_router(get_connection, fetch_current_student_record))
 
 
@@ -571,13 +577,21 @@ def verify_student_session(cookie: str) -> str:
     return email.strip()
 
 
-@app.get("/students/current")
-async def get_current_student(request: IncomingRequest):
+async def get_verified_student_identity(request: IncomingRequest) -> str:
     cookie = request.headers.get("cookie")
     if not cookie:
         raise HTTPException(status_code=401, detail="Student sign-in is required.")
-    identity = await run_in_threadpool(verify_student_session, cookie)
+    return await run_in_threadpool(verify_student_session, cookie)
 
+
+app.include_router(create_student_analysis_router(
+    get_connection, fetch_current_student_record, get_verified_student_identity
+))
+
+
+@app.get("/students/current")
+async def get_current_student(request: IncomingRequest):
+    identity = await get_verified_student_identity(request)
     try:
         student = await fetch_current_student_record(identity)
     except psycopg.errors.UndefinedTable as error:
@@ -1496,11 +1510,14 @@ async def fetch_chapter_for_quiz(chapter_id: int, class_id: int) -> dict:
     query = """
         SELECT
             content.chapter_id,
+            subject.subject_name,
             COALESCE(NULLIF(BTRIM(content.content_title), ''), chapter.chapter_name, 'Chapter') AS chapter_title,
             COALESCE(content.full_text_content, '') AS full_text_content
         FROM sgs_chapter_content content
         LEFT JOIN sgs_chapter_master chapter
           ON chapter.chapter_id = content.chapter_id
+        LEFT JOIN sgs_subject_master subject
+          ON subject.subject_id = content.subject_id AND subject.class_id = content.class_id
         WHERE content.chapter_id = %s
           AND content.class_id = %s
           AND COALESCE(content.is_active, true) = true
@@ -1792,10 +1809,14 @@ async def get_quiz_results(
 
 
 @app.post("/ai/generate-mock-test")
-async def generate_ai_mock_test(payload: MockTestGenerationInput):
+async def generate_ai_mock_test(payload: MockTestGenerationInput, request: IncomingRequest):
     question_count = 5
-    student = await fetch_student_with_class(payload.user_email)
+    identity = await get_verified_student_identity(request)
+    signing_key()
+    student = await fetch_student_with_class(identity)
     chapter = await fetch_chapter_for_quiz(payload.chapter_id, student["class_id"])
+    if not chapter.get("subject_name"):
+        raise HTTPException(status_code=409, detail="This chapter has no subject mapping.")
     resource_parts, source_files = await fetch_quiz_study_material_parts(payload.chapter_id)
     content = str(chapter["full_text_content"])[:18000]
     if not resource_parts and not content.strip():
@@ -1846,7 +1867,7 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput):
             prompt,
             module_name="Assessments",
             feature_used="Mock Test Generation",
-            user_email=payload.user_email,
+            user_email=identity,
             resource_parts=resource_parts,
             max_output_tokens=6144,
         )
@@ -1862,6 +1883,7 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput):
             detail="AI did not return exactly 5 valid mock-test questions. Please generate again.",
         )
 
+    questions = questions[:question_count]
     return {
         "chapter_id": chapter["chapter_id"],
         "chapter_title": chapter["chapter_title"],
@@ -1869,8 +1891,60 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput):
         "duration_minutes": 15,
         "resource_count": len(source_files),
         "source_files": source_files,
-        "quiz": questions[:question_count],
+        "attempt_token": create_attempt(student["student_id"], chapter["chapter_id"], [q["answer"] for q in questions]),
+        "quiz": questions,
     }
+
+
+@app.post("/mock-test-results")
+async def save_mock_test_result(payload: MockTestResultInput, request: IncomingRequest):
+    identity = await get_verified_student_identity(request)
+    student = await fetch_student_with_class(identity)
+    attempt = read_attempt(payload.attempt_token, student["student_id"])
+    if any(answer is not None and not 0 <= answer < 4 for answer in payload.answers):
+        raise HTTPException(status_code=422, detail="Invalid answer option.")
+    chapter = await fetch_chapter_for_quiz(attempt["chapter"], student["class_id"])
+    subject = chapter.get("subject_name")
+    if not subject:
+        raise HTTPException(status_code=409, detail="This chapter has no subject mapping.")
+
+    score = sum(answer == expected for answer, expected in zip(payload.answers, attempt["answers"]))
+    percentage = score * 20
+    try:
+        async with get_connection() as connection:
+            async with connection.cursor(row_factory=dict_row) as cursor:
+                await cursor.execute(
+                    """INSERT INTO sgs_assessments
+                         (mock_attempt_id, title, chapter_id, assessment_date, max_marks,
+                          class_name, section, class_id, subject, total_students, submitted)
+                       VALUES (%s, %s, %s, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date,
+                               5, %s, %s, %s, %s, 1, 1)
+                       ON CONFLICT (mock_attempt_id) DO NOTHING RETURNING assessment_id""",
+                    (attempt["attempt"], f"Mock Test - {subject}", chapter["chapter_id"],
+                     student["class_name"], student["section"] or "", student["class_id"], subject),
+                )
+                assessment = await cursor.fetchone()
+                if assessment:
+                    await cursor.execute(
+                        """INSERT INTO sgs_assessment_results
+                             (assessment_id, student_id, roll_number, student_name, marks_obtained, percentage)
+                           VALUES (%s, %s, %s, %s, %s, %s)""",
+                        (assessment["assessment_id"], student["student_id"], student["roll_no"] or "",
+                         student["full_name"], score, percentage),
+                    )
+                await cursor.execute(
+                    """SELECT r.result_id, r.marks_obtained AS score, a.max_marks AS total_marks, r.percentage
+                       FROM sgs_assessments a JOIN sgs_assessment_results r USING (assessment_id)
+                       WHERE a.mock_attempt_id = %s AND r.student_id = %s""",
+                    (attempt["attempt"], student["student_id"]),
+                )
+                result = await cursor.fetchone()
+            if not result:
+                raise HTTPException(status_code=409, detail="Mock Test result could not be confirmed.")
+            await connection.commit()
+    except psycopg.Error as error:
+        raise HTTPException(status_code=500, detail="Unable to save Mock Test result.") from error
+    return {"result": result}
 
 
 @app.post("/ai/translate-text")
@@ -1997,7 +2071,16 @@ async def build_learning_profile_payload(profile: LearningProfileInput):
 
 
 async def calculate_performance_summary(student_id: int) -> dict:
-    return await calculate_marks_summary(student_id, get_connection)
+    rows = await fetch_analysis_rows(student_id, get_connection)
+    return summarize_learning_performance(student_id, rows)
+
+
+async def learning_path_student(request: IncomingRequest, student_id: int) -> dict:
+    identity = await get_verified_student_identity(request)
+    student = await fetch_current_student_record(identity)
+    if student["student_id"] != student_id:
+        raise HTTPException(status_code=403, detail="Student access is required.")
+    return student
 
 
 def _progress_percentage(value, maximum):
@@ -2192,18 +2275,21 @@ async def get_student_progress(
 
 @app.get("/student-performance-summary")
 async def get_student_performance_summary(
+    request: IncomingRequest,
     student_id: int = Query(..., ge=1),
 ):
+    await learning_path_student(request, student_id)
     return await calculate_performance_summary(student_id)
 
 
 @app.post("/learning-path/generate-overall")
-async def generate_overall_learning_path(payload: PerformanceLearningPathInput):
+async def generate_overall_learning_path(payload: PerformanceLearningPathInput, request: IncomingRequest):
+    await learning_path_student(request, payload.student_id)
     performance = await calculate_performance_summary(payload.student_id)
     classification = performance["classification"]
     if classification is None:
         raise HTTPException(409, detail="No graded marks are available yet. Please try again after marks are recorded.")
-    metrics = {key: performance[key] for key in CATEGORIES}
+    metrics = {key: performance[key] for key in LEARNING_TEST_CATEGORIES}
     metrics["overall_score"] = performance["overall_score"]
 
     try:
@@ -2226,7 +2312,8 @@ async def generate_overall_learning_path(payload: PerformanceLearningPathInput):
 
 
 @app.post("/ai/generate-study-content")
-async def generate_study_content(payload: StudyContentGenerationInput):
+async def generate_study_content(payload: StudyContentGenerationInput, request: IncomingRequest):
+    student = await learning_path_student(request, payload.student_id)
     performance = await calculate_performance_summary(payload.student_id)
     classification = performance["classification"]
     if classification is None:
@@ -2239,6 +2326,7 @@ async def generate_study_content(payload: StudyContentGenerationInput):
             full_text_content
         FROM sgs_chapter_content
         WHERE chapter_content_id = %s
+          AND class_id = %s
           AND full_text_content IS NOT NULL
           AND BTRIM(full_text_content) <> ''
         LIMIT 1;
@@ -2247,7 +2335,7 @@ async def generate_study_content(payload: StudyContentGenerationInput):
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query, (payload.chapter_content_id,))
+                await cursor.execute(query, (payload.chapter_content_id, student["class_id"]))
                 chapter = await cursor.fetchone()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
@@ -2267,7 +2355,7 @@ async def generate_study_content(payload: StudyContentGenerationInput):
         Learner type: {classification}
         Chapter title: {chapter["content_title"]}
         Overall performance metrics:
-        {json.dumps({key: performance[key] for key in [*CATEGORIES, "overall_score"]})}
+        {json.dumps({key: performance[key] for key in [*LEARNING_TEST_CATEGORIES, "overall_score"]})}
 
         Return only valid JSON in this exact shape:
         {{

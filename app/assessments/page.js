@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
 import AppSelect from "../app-select";
@@ -84,16 +84,18 @@ function MockTestView() {
   const [error, setError] = useState("");
   const [showSubmitConfirmation, setShowSubmitConfirmation] = useState(false);
   const [autoSubmitted, setAutoSubmitted] = useState(false);
+  const [attemptToken, setAttemptToken] = useState("");
+  const [savedResult, setSavedResult] = useState(null);
+  const [savingResult, setSavingResult] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const submitting = useRef(false);
 
   const selectedChapter = useMemo(
     () => mockTestChapters.find((chapter) => String(chapter.chapter_id) === String(chapterId)) || null,
     [chapterId, mockTestChapters]
   );
   const answeredCount = Object.keys(answers).length;
-  const score = useMemo(
-    () => questions.reduce((total, question, index) => total + (answers[index] === question.answer ? 1 : 0), 0),
-    [answers, questions]
-  );
+  const score = Number(savedResult?.score ?? 0);
   const activeQuestion = questions[currentQuestion];
 
   useEffect(() => {
@@ -174,19 +176,48 @@ function MockTestView() {
     return () => { cancelled = true; };
   }, [studentEmail, subjectId]);
 
+  const submitMockTest = useCallback(async (automatic = false) => {
+    if (submitting.current || !attemptToken) return;
+    submitting.current = true;
+    setSavingResult(true);
+    setSaveError("");
+    setShowSubmitConfirmation(false);
+    if (automatic) setAutoSubmitted(true);
+    try {
+      const response = await fetchWithTimeout(`${API_BASE_URL}/mock-test-results`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          attempt_token: attemptToken,
+          answers: questions.map((_, index) => answers[index] ?? null)
+        })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.result) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Unable to save Mock Test result.");
+      }
+      setSavedResult(data.result);
+      setPhase("results");
+    } catch (submitError) {
+      setSaveError(submitError.message || "Unable to save Mock Test result.");
+    } finally {
+      submitting.current = false;
+      setSavingResult(false);
+    }
+  }, [answers, attemptToken, questions]);
+
   useEffect(() => {
-    if (phase !== "testing") return undefined;
+    if (phase !== "testing" || savingResult || saveError) return undefined;
 
     if (timeLeft <= 0) {
-      setAutoSubmitted(true);
-      setPhase("results");
-      setShowSubmitConfirmation(false);
+      void submitMockTest(true);
       return undefined;
     }
 
     const timerId = window.setTimeout(() => setTimeLeft((current) => Math.max(0, current - 1)), 1000);
     return () => window.clearTimeout(timerId);
-  }, [phase, timeLeft]);
+  }, [phase, timeLeft, savingResult, saveError, submitMockTest]);
 
   async function generateMockTest() {
     if (!selectedChapter) {
@@ -203,13 +234,16 @@ function MockTestView() {
     setTimeLeft(MOCK_TEST_DURATION_SECONDS);
     setPhase("setup");
     setAutoSubmitted(false);
+    setAttemptToken("");
+    setSavedResult(null);
+    setSaveError("");
 
     try {
-      const userEmail = await getLoggedInUserEmail();
       const response = await fetchWithTimeout(`${API_BASE_URL}/ai/generate-mock-test`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chapter_id: Number(chapterId), user_email: userEmail })
+        body: JSON.stringify({ chapter_id: Number(chapterId) })
       });
       const data = await response.json().catch(() => ({}));
 
@@ -218,11 +252,12 @@ function MockTestView() {
       }
 
       const generatedQuestions = Array.isArray(data.quiz) ? data.quiz : [];
-      if (generatedQuestions.length !== 5) {
+      if (generatedQuestions.length !== 5 || !data.attempt_token) {
         throw new Error("AI must return exactly 5 valid questions. Please generate again.");
       }
 
       setQuestions(generatedQuestions);
+      setAttemptToken(data.attempt_token);
       setChapterTitle(data.chapter_title || selectedChapter.content_title);
       setTimeLeft(Number(data.duration_minutes || 15) * 60);
       setPhase("testing");
@@ -238,7 +273,7 @@ function MockTestView() {
   }
 
   function selectAnswer(optionIndex) {
-    if (phase !== "testing") return;
+    if (phase !== "testing" || submitting.current || saveError || timeLeft <= 0) return;
     setAnswers((current) => ({ ...current, [currentQuestion]: optionIndex }));
   }
 
@@ -248,11 +283,6 @@ function MockTestView() {
         ? current.filter((index) => index !== currentQuestion)
         : [...current, currentQuestion]
     ));
-  }
-
-  function submitMockTest() {
-    setPhase("results");
-    setShowSubmitConfirmation(false);
   }
 
   function resetMockTest() {
@@ -268,7 +298,7 @@ function MockTestView() {
     setChapterTitle(selectedChapter.title);
   }
 
-  const percentage = questions.length ? Math.round((score / questions.length) * 100) : 0;
+  const percentage = Number(savedResult?.percentage ?? 0);
 
   return (
     <section className="mock-test-view">
@@ -344,7 +374,7 @@ function MockTestView() {
             </div>
 
             {activeQuestion && (
-              <fieldset className="quiz-question mock-question" disabled={phase === "results"}>
+              <fieldset className="quiz-question mock-question" disabled={phase === "results" || savingResult || Boolean(saveError) || timeLeft <= 0}>
                 <legend>{currentQuestion + 1}. {activeQuestion.question}</legend>
                 <div className="quiz-options">
                   {activeQuestion.options.map((option, optionIndex) => {
@@ -411,7 +441,11 @@ function MockTestView() {
                   <div><span>For Review</span><strong>{reviewed.length}</strong></div>
                   <div><span>Unanswered</span><strong>{5 - answeredCount}</strong></div>
                 </div>
-                <button className="primary-button mock-submit-button" type="button" onClick={() => setShowSubmitConfirmation(true)}>Submit Mock Test</button>
+                {saveError && <div className="learning-status error" role="alert">{saveError}</div>}
+                <button className="primary-button mock-submit-button" type="button" disabled={savingResult}
+                  onClick={() => saveError ? void submitMockTest() : setShowSubmitConfirmation(true)}>
+                  {savingResult ? "Saving..." : saveError ? "Retry Saving" : "Submit Mock Test"}
+                </button>
               </>
             ) : (
               <>
@@ -439,7 +473,7 @@ function MockTestView() {
             {answeredCount < 5 && <div className="submission-warning">{5 - answeredCount} question(s) are unanswered.</div>}
             <div className="confirmation-actions">
               <button className="soft-button" type="button" onClick={() => setShowSubmitConfirmation(false)}>Continue Test</button>
-              <button className="primary-button" type="button" onClick={submitMockTest}>Submit Now</button>
+              <button className="primary-button" type="button" onClick={() => void submitMockTest()}>Submit Now</button>
             </div>
           </section>
         </div>

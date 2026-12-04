@@ -8,7 +8,14 @@ from urllib.request import Request, urlopen
 from typing import Any
 
 from utils.ai_tracker import log_ai_usage
-from performance_summary import CATEGORIES, LABELS, marks_classification
+from performance_summary import LABELS, marks_classification
+
+ANALYSIS_TEST_LABELS = {
+    "weekly_test_marks": "Weekly Test",
+    "monthly_test_marks": "Monthly Test",
+    "quarterly_exam_marks": "Quarterly Exam",
+    "half_yearly_exam_marks": "Half-Yearly Exam",
+}
 
 
 TRACKS = {
@@ -98,7 +105,7 @@ def _path_prompt_rules(metrics):
     if "overall_score" in metrics:
         return (
             "Keep the supplied classification fixed. It selects a learning-material track from academic marks, "
-            "not measured reading speed. Use only the supplied PT1, PT2, weekly-test, quiz and assignment percentages. "
+            "not measured reading speed. Use only the supplied assessment percentages and overall score. "
             "Null means not graded or unavailable, never zero or a missing submission. Do not infer retry counts, "
             "reading speed, attendance, time management or ability from these marks. State only supported evidence. "
             "Return concise JSON only: summary, focus_area, steps, recommended_materials."
@@ -393,12 +400,15 @@ def _list_or_default(value: Any, default: list[str]) -> list[str]:
 
 def _focus_area(metrics: dict[str, Any]) -> str:
     if "overall_score" in metrics:
-        available = [(key, metrics.get(key)) for key in CATEGORIES if metrics.get(key) is not None]
+        labels = ANALYSIS_TEST_LABELS if "monthly_test_marks" in metrics else LABELS
+        available = [(label, metrics[key]) for key, label in labels.items() if metrics.get(key) is not None]
         if not available:
+            if metrics["overall_score"] is not None:
+                return "Use the recorded overall performance to choose revision and practice activities."
             return "Collect graded work before choosing a personalized learning-material track."
         weakest, value = min(available, key=lambda item: item[1])
         if value < 75:
-            return f"Practise the topics covered in {LABELS[weakest]} with guided examples and regular review."
+            return f"Practise the topics covered in {weakest} with guided examples and regular review."
         return "Maintain strong recorded performance with challenge practice and regular revision."
     if "assignment_marks" in metrics or "unit_test_marks" in metrics:
         for key, text in [

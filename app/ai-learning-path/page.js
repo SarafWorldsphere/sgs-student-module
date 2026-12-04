@@ -52,10 +52,9 @@ export default function AiLearningPathPage() {
   const [student, setStudent] = useState(null);
   const [studentEmail, setStudentEmail] = useState("");
   const [performance, setPerformance] = useState(null);
-  const [classes, setClasses] = useState([]);
   const [subjects, setSubjects] = useState([]);
   const [chapters, setChapters] = useState([]);
-  const [selectedClass, setSelectedClass] = useState("");
+  const selectedClass = student?.class_id ? String(student.class_id) : "";
   const [selectedSubject, setSelectedSubject] = useState("");
   const [selectedChapter, setSelectedChapter] = useState("");
   const [learningPath, setLearningPath] = useState(null);
@@ -80,25 +79,15 @@ export default function AiLearningPathPage() {
       try {
         const email = await getLoggedInUserEmail();
         if (!email) throw new Error("Logged-in student email is unavailable.");
-        const emailParams = new URLSearchParams({ email });
-        const [studentData, classesData] = await Promise.all([
-          fetchJson(`${API_BASE_URL}/students/current?${emailParams.toString()}`),
-          fetchJson(`${API_BASE_URL}/classes?${emailParams.toString()}`)
-        ]);
+        const studentData = await fetchJson(`${API_BASE_URL}/students/current`);
         const currentStudent = studentData.student;
-        const currentClassId = currentStudent?.class_id;
-        const availableClasses = Array.isArray(classesData.classes) ? classesData.classes : [];
-        const classId = availableClasses.some((item) => String(item.class_id) === String(currentClassId))
-          ? String(currentClassId)
-          : String(availableClasses[0]?.class_id || "");
+        if (!currentStudent?.class_id) throw new Error("No class is assigned to this student.");
 
         const performanceData = await fetchJson(`${API_BASE_URL}/student-performance-summary?student_id=${currentStudent.student_id}`);
 
         if (!cancelled) {
           setStudentEmail(email);
           setStudent(currentStudent);
-          setClasses(availableClasses);
-          setSelectedClass(classId);
           setPerformance(performanceData);
         }
       } catch (loadError) {
@@ -251,7 +240,7 @@ export default function AiLearningPathPage() {
 
   async function generateStudyContent() {
     if (!student || !selectedChapter || !classification) {
-      setError("Please select a class, subject, and chapter before generating content.");
+      setError("Please select a subject and chapter before generating content.");
       return;
     }
 
@@ -288,7 +277,6 @@ export default function AiLearningPathPage() {
             <div className="card-title-row">
               <div>
                 <h2>AI Learning Path</h2>
-                <p>PT1, PT2, weekly test, quiz and assignment marks guide your learning path. Select a chapter for study content.</p>
               </div>
               <span className={`status-pill ${classification ? "completed" : "not-started"}`}>{classification || "Awaiting marks"}</span>
             </div>
@@ -306,33 +294,13 @@ export default function AiLearningPathPage() {
             </div>
 
             <div className="result-grid learning-marks-grid" aria-label="Marks used for learning path">
-              <div><span>PT1</span><strong>{metricValue(performance?.pt1_marks)}</strong></div>
-              <div><span>PT2</span><strong>{metricValue(performance?.pt2_marks)}</strong></div>
               <div><span>Weekly Test</span><strong>{metricValue(performance?.weekly_test_marks)}</strong></div>
-              <div><span>Quiz</span><strong>{metricValue(performance?.quiz_score)}</strong></div>
-              <div><span>Assignment</span><strong>{metricValue(performance?.assignment_marks)}</strong></div>
-              <div><span>Overall Score</span><strong>{metricValue(performance?.overall_score)}</strong></div>
+              <div><span>Monthly Test</span><strong>{metricValue(performance?.monthly_test_marks)}</strong></div>
+              <div><span>Quarterly Exam</span><strong>{metricValue(performance?.quarterly_exam_marks)}</strong></div>
+              <div><span>Half-Yearly Exam</span><strong>{metricValue(performance?.half_yearly_exam_marks)}</strong></div>
             </div>
-            {performance && <p className="learning-scoring-note">Equal weight for available categories only. Slow: below 50%; Average: 50–below 75%; Fast: 75% or above. This chooses study material, not a measured reading speed.</p>}
             {performance && !classification && <div className="learning-status notice" role="status">No graded marks are available yet. Your learning path will be available after marks are recorded.</div>}
-            {Boolean(performance?.grading_scale_needed?.length) && <div className="learning-status notice" role="status">Some {performance.grading_scale_needed.join(", ")} marks need a confirmed grading scale before they can be included.</div>}
-
             <div className="learning-form-grid">
-              <label>
-                <span>Class</span>
-                <AppSelect
-                  value={selectedClass}
-                  options={classes.map((classItem) => ({
-                    value: classItem.class_id,
-                    label: `${classItem.class_name}${classItem.section_name ? ` - ${classItem.section_name}` : ""}`
-                  }))}
-                  disabled={loadingPage}
-                  onChange={setSelectedClass}
-                  placeholder="Select Class"
-                  ariaLabel="Select class"
-                  searchable
-                />
-              </label>
               <label>
                 <span>Subject</span>
                 <AppSelect

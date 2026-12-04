@@ -34,34 +34,6 @@ function RingChart({ overallAverage, subjects }) {
 }
 
 
-function TimelineChart({ timeline }) {
-  const values = timeline.length ? timeline.map((item) => Number(item.average_percentage || 0)) : [0];
-  const xForIndex = (index) => values.length === 1 ? 188 : 24 + index * (330 / (values.length - 1));
-  const points = values.map((value, index) => `${xForIndex(index)},${150 - (value / 100) * 116}`).join(" ");
-
-  return (
-    <div className="chart-panel">
-      <svg viewBox="0 0 380 190" role="img" aria-label="Student test result timeline">
-        {[40, 75, 110, 145].map((y) => <line className="chart-grid-line" x1="18" x2="354" y1={y} y2={y} key={y} />)}
-        <polyline className="line-solid" points={points} />
-        {values.map((value, index) => (
-          <circle
-            className="line-dot"
-            cx={xForIndex(index)}
-            cy={150 - (value / 100) * 116}
-            r="5"
-            key={`${value}-${index}`}
-          />
-        ))}
-      </svg>
-      <div className="chart-labels">
-        {timeline.map((item) => <span key={`${item.label}-${item.assessment_date}`}>{item.label}</span>)}
-      </div>
-    </div>
-  );
-}
-
-
 export default function StudentAnalysisView() {
   const [analysis, setAnalysis] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -76,7 +48,7 @@ export default function StudentAnalysisView() {
         if (!email) {
           throw new Error("Logged-in student email is unavailable.");
         }
-        const response = await fetch(`${API_BASE_URL}/student-analysis?email=${encodeURIComponent(email)}`);
+        const response = await fetch(`${API_BASE_URL}/student-analysis`, { credentials: "include" });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
           throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load student analysis.");
@@ -109,7 +81,6 @@ export default function StudentAnalysisView() {
   }
 
   const subjects = analysis?.subject_performance || [];
-  const timeline = analysis?.timeline || [];
   const detailedTests = analysis?.detailed_tests || [];
   const focusAreas = analysis?.focus_areas || [];
   const initials = String(analysis?.student?.full_name || "Student")
@@ -150,15 +121,10 @@ export default function StudentAnalysisView() {
           </article>
 
           <article className="analysis-card">
-            <h3>Test Result Timeline</h3>
-            <TimelineChart timeline={timeline} />
-          </article>
-
-          <article className="analysis-card">
             <h3>Detailed Test Performance by Subject</h3>
             <div className="test-performance-list">
               {detailedTests.map((test) => (
-                <div className="test-row" key={`${test.test_name}-${test.assessment_date}`}>
+                <div className="test-row" key={test.test_key || `${test.test_name}-${test.assessment_date}`}>
                   <strong>{test.test_name}</strong>
                   <span>{test.subjects.map((item) => `${item.subject}: ${Math.round(item.percentage)}%`).join("  |  ")}</span>
                 </div>

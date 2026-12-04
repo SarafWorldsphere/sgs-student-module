@@ -99,9 +99,20 @@ class GenerationApiTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(main.app)
         self.addCleanup(self.client.close)
+        session_student = patch.object(
+            main, "learning_path_student", AsyncMock(return_value={"student_id": 1, "class_id": 8})
+        )
+        session_student.start()
+        self.addCleanup(session_student.stop)
 
     def test_generation_reads_db_marks_instead_of_trusting_browser_values(self):
-        summary = summarize_rows(1, [], [], [], [{"percentage": 80}])
+        summary = main.summarize_learning_performance(1, [
+            {"title": "Weekly Test - English", "percentage": 60},
+            {"title": "Monthly Test - English", "percentage": 80},
+            {"title": "Quarterly Exam - English", "percentage": 90},
+            {"title": "Half-Yearly Exam - English", "percentage": 90},
+            {"title": "Quiz - English", "percentage": 80, "attempt_key": "quiz:1"},
+        ])
         generator = SimpleNamespace(generate_path=AsyncMock(return_value={"track_title": "Fast Reader Material"}))
         with patch.object(main, "calculate_performance_summary", AsyncMock(return_value=summary)), \
              patch.object(main, "fetch_student_email", AsyncMock(return_value="student@gmail.com")), \
@@ -109,18 +120,21 @@ class GenerationApiTests(unittest.TestCase):
             response = self.client.post("/learning-path/generate-overall", json={"student_id": 1, "quiz_score": 0, "assignment_marks": 0})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["classification"], "Fast Reader")
-        self.assertEqual(generator.generate_path.await_args.args[2]["quiz_score"], 80)
+        metrics = generator.generate_path.await_args.args[2]
+        self.assertEqual(metrics, {"weekly_test_marks": 60, "monthly_test_marks": 80,
+                                   "quarterly_exam_marks": 90, "half_yearly_exam_marks": 90,
+                                   "overall_score": 80})
         self.assertEqual(response.json()["performance"], summary)
 
     def test_ungraded_student_does_not_call_ai(self):
-        with patch.object(main, "calculate_performance_summary", AsyncMock(return_value=summarize_rows(1, [], [], [], []))), \
+        with patch.object(main, "calculate_performance_summary", AsyncMock(return_value=main.summarize_learning_performance(1, []))), \
              patch.object(main, "get_learning_path_generator") as generator:
             response = self.client.post("/learning-path/generate-overall", json={"student_id": 1})
         self.assertEqual(response.status_code, 409)
         generator.assert_not_called()
 
     def test_study_content_uses_the_same_db_classification_as_the_path(self):
-        summary = summarize_rows(1, [], [], [], [{"percentage": 80}])
+        summary = main.summarize_learning_performance(1, [{"title": "Monthly Test", "percentage": 80}])
         cursor = SimpleNamespace(execute=AsyncMock(), fetchone=AsyncMock(return_value={
             "chapter_content_id": 2, "content_title": "Motion", "full_text_content": "Speed is distance divided by time."}))
 
