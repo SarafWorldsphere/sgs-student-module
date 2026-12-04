@@ -124,6 +124,7 @@ export default function StudyMaterialPage() {
         const params = new URLSearchParams({
           class_id: selectedClass,
           subject_id: selectedSubject,
+          study_material_only: "true",
           email: studentEmail
         });
         const data = await fetchJson(`${API_BASE_URL}/chapter-content-list?${params.toString()}`);
@@ -232,7 +233,7 @@ export default function StudyMaterialPage() {
             <h2>Chapter Content & Study Material</h2>
             {error && <div className="material-status error" role="alert">{error}</div>}
             {!error && hasLoaded && materials.length === 0 && (
-              <div className="material-status">No PDF study material is uploaded for this chapter yet.</div>
+              <div className="material-status">No study material is uploaded for this chapter yet.</div>
             )}
             <div className="material-table-wrap">
               <table className="data-table">
@@ -248,19 +249,19 @@ export default function StudyMaterialPage() {
                 <tbody>
                   {materials.map((material) => (
                     <tr key={material.file_id}>
-                      <td><span className="file-badge pdf">PDF</span></td>
+                      <td><span className="file-badge">{material.content_type}</span></td>
                       <td>{material.content_title}</td>
-                      <td>PDF study material for the selected chapter.</td>
+                      <td>Study material for the selected chapter.</td>
                       <td>{material.file_name}</td>
                       <td>
                         <div className="material-actions">
-                          <button
+                          {material.view_url && <button
                             className="table-action"
                             type="button"
                             onClick={() => setPreviewMaterial(material)}
                           >
                             View
-                          </button>
+                          </button>}
                           <a className="table-action" href={material.download_url}>
                             Download
                           </a>
@@ -283,7 +284,7 @@ export default function StudyMaterialPage() {
               <div className="card-title-row">
                 <h2>{previewMaterial.content_title}</h2>
                 <div className="pdf-view-actions">
-                  <a className="soft-button" href={previewMaterial.download_url}>Download PDF</a>
+                  <a className="soft-button" href={previewMaterial.download_url}>Download file</a>
                   <button className="soft-button" type="button" onClick={() => setPreviewMaterial(null)}>
                     Close
                   </button>
@@ -292,7 +293,7 @@ export default function StudyMaterialPage() {
               <iframe
                 className="pdf-document-frame"
                 src={previewMaterial.view_url}
-                title={`${previewMaterial.content_title} PDF`}
+                title={previewMaterial.file_name}
               />
             </article>
           )}

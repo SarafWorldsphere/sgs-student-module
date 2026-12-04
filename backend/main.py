@@ -934,6 +934,7 @@ async def get_chapter_content_list(
     class_id: int = Query(..., ge=1),
     subject_id: int = Query(..., ge=1),
     email: str = Query(..., min_length=3, max_length=150),
+    study_material_only: bool = False,
 ):
     student = await fetch_student_with_class(email)
     if class_id != student["class_id"]:
@@ -955,15 +956,16 @@ async def get_chapter_content_list(
               AND content.chapter_content_id IS NOT NULL
               AND NULLIF(BTRIM(content.content_title), '') IS NOT NULL
               AND (
-                  NULLIF(BTRIM(content.full_text_content), '') IS NOT NULL
+                  (NOT %s AND NULLIF(BTRIM(content.full_text_content), '') IS NOT NULL)
                   OR EXISTS (
                       SELECT 1
                       FROM sgs_file_storage_metadata metadata
                       WHERE metadata.entity_id = content.chapter_id
                         AND UPPER(BTRIM(metadata.entity_type)) = %s
                         AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
-                        AND LOWER(COALESCE(NULLIF(BTRIM(metadata.file_name), ''),
-                            SPLIT_PART(SPLIT_PART(BTRIM(metadata.file_url), '?', 1), '#', 1))) LIKE '%%.pdf'
+                        AND (NOT %s OR NOT metadata.is_textbook)
+                        AND (%s OR LOWER(COALESCE(NULLIF(BTRIM(metadata.file_name), ''),
+                            SPLIT_PART(SPLIT_PART(BTRIM(metadata.file_url), '?', 1), '#', 1))) LIKE '%%.pdf')
                         AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
                   )
               )
@@ -977,7 +979,8 @@ async def get_chapter_content_list(
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query, (class_id, subject_id, STUDY_MATERIAL_ENTITY_TYPE))
+                await cursor.execute(query, (class_id, subject_id, study_material_only, STUDY_MATERIAL_ENTITY_TYPE,
+                                                   study_material_only, study_material_only))
                 chapters = await cursor.fetchall()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
@@ -1010,7 +1013,11 @@ async def get_study_materials(
          AND UPPER(BTRIM(metadata.entity_type)) = %s
         WHERE content.chapter_content_id = %s
           AND content.class_id = %s
+          AND COALESCE(content.is_active, true) = true
+          AND LOWER(COALESCE(content.record_status, 'Active')) = 'active'
           AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
+          AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
+          AND NOT metadata.is_textbook
         ORDER BY metadata.created_at DESC NULLS LAST, metadata.file_id DESC;
     """
 
@@ -1037,14 +1044,19 @@ async def get_study_materials(
                 row["file_url"],
                 row["file_name"],
             )
+            mime_type = mimetypes.guess_type(row["file_name"] or "")[0]
+            can_preview = mime_type in {
+                "application/pdf", "text/plain", "image/png", "image/jpeg",
+                "image/gif", "image/webp", "image/bmp", "image/avif",
+            }
             materials.append(
                 {
                     "file_id": row["file_id"],
                     "chapter_id": row["chapter_id"],
                     "content_title": row["content_title"],
                     "file_name": row["file_name"],
-                    "content_type": "PDF",
-                    "view_url": view_url,
+                    "content_type": Path(row["file_name"] or "").suffix.lstrip(".").upper() or "File",
+                    "view_url": view_url if can_preview else None,
                     "download_url": download_url,
                     "created_at": row["created_at"],
                 }
