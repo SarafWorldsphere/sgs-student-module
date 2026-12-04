@@ -52,6 +52,8 @@ export default function AiLearningPathPage() {
   const [student, setStudent] = useState(null);
   const [studentEmail, setStudentEmail] = useState("");
   const [performance, setPerformance] = useState(null);
+  const [performanceRevision, setPerformanceRevision] = useState(0);
+  const [loadingPerformance, setLoadingPerformance] = useState(false);
   const [subjects, setSubjects] = useState([]);
   const [chapters, setChapters] = useState([]);
   const selectedClass = student?.class_id ? String(student.class_id) : "";
@@ -83,12 +85,9 @@ export default function AiLearningPathPage() {
         const currentStudent = studentData.student;
         if (!currentStudent?.class_id) throw new Error("No class is assigned to this student.");
 
-        const performanceData = await fetchJson(`${API_BASE_URL}/student-performance-summary?student_id=${currentStudent.student_id}`);
-
         if (!cancelled) {
           setStudentEmail(email);
           setStudent(currentStudent);
-          setPerformance(performanceData);
         }
       } catch (loadError) {
         if (!cancelled) {
@@ -192,31 +191,41 @@ export default function AiLearningPathPage() {
     };
   }, [selectedClass, selectedSubject, studentEmail]);
 
-  async function refreshPerformance() {
-    if (!student?.student_id) {
-      return;
-    }
+  useEffect(() => {
+    if (!student?.student_id || !selectedSubject) return;
 
-    setStatus("Refreshing performance summary...");
+    const controller = new AbortController();
+    const params = new URLSearchParams({ student_id: student.student_id, subject_id: selectedSubject });
+    setLoadingPerformance(true);
+    fetchJson(`${API_BASE_URL}/student-performance-summary?${params}`, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setPerformance(data);
+      })
+      .catch((loadError) => {
+        if (!controller.signal.aborted) setError(loadError.message || "Unable to load subject marks.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingPerformance(false);
+      });
+    return () => controller.abort();
+  }, [student, selectedSubject, performanceRevision]);
+
+  function clearSubjectResults() {
+    setPerformance(null);
+    setLearningPath(null);
+    setGeneratedContent(null);
+    setStatus("");
     setError("");
-
-    try {
-      const data = await fetchJson(`${API_BASE_URL}/student-performance-summary?student_id=${student.student_id}`);
-      setPerformance(data);
-      setLearningPath(null);
-      setGeneratedContent(null);
-      setStatus("Performance summary refreshed.");
-    } catch (refreshError) {
-      setError(refreshError.message || "Unable to refresh performance summary.");
-    }
   }
 
   async function generateLearningPath() {
-    if (!student || !classification) {
+    if (!student || !selectedSubject || !classification) {
       return;
     }
 
     setGeneratingPath(true);
+    setLearningPath(null);
+    setGeneratedContent(null);
     setStatus("Generating AI learning path...");
     setError("");
 
@@ -225,12 +234,13 @@ export default function AiLearningPathPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          student_id: student.student_id
+          student_id: student.student_id,
+          subject_id: Number(selectedSubject)
         })
       });
       setPerformance(data.performance);
       setLearningPath(data.learning_path);
-      setStatus("AI learning path generated from overall performance.");
+      setStatus("AI learning path generated for the selected subject.");
     } catch (generateError) {
       setError(generateError.message || "Unable to generate learning path.");
     } finally {
@@ -239,7 +249,7 @@ export default function AiLearningPathPage() {
   }
 
   async function generateStudyContent() {
-    if (!student || !selectedChapter || !classification) {
+    if (!student || !selectedSubject || !selectedChapter || !classification || !learningPath) {
       setError("Please select a subject and chapter before generating content.");
       return;
     }
@@ -254,6 +264,7 @@ export default function AiLearningPathPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           student_id: student.student_id,
+          subject_id: Number(selectedSubject),
           chapter_content_id: Number(selectedChapter)
         })
       });
@@ -278,7 +289,7 @@ export default function AiLearningPathPage() {
               <div>
                 <h2>AI Learning Path</h2>
               </div>
-              <span className={`status-pill ${classification ? "completed" : "not-started"}`}>{classification || "Awaiting marks"}</span>
+              <span className={`status-pill ${classification ? "completed" : "not-started"}`}>{classification || (selectedSubject ? "Awaiting marks" : "Select a subject")}</span>
             </div>
 
             <div className="learning-track-grid">
@@ -293,21 +304,28 @@ export default function AiLearningPathPage() {
               ))}
             </div>
 
-            <div className="result-grid learning-marks-grid" aria-label="Marks used for learning path">
+            {performance && <div className="result-grid learning-marks-grid" aria-label="Marks used for learning path">
               <div><span>Weekly Test</span><strong>{metricValue(performance?.weekly_test_marks)}</strong></div>
               <div><span>Monthly Test</span><strong>{metricValue(performance?.monthly_test_marks)}</strong></div>
               <div><span>Quarterly Exam</span><strong>{metricValue(performance?.quarterly_exam_marks)}</strong></div>
               <div><span>Half-Yearly Exam</span><strong>{metricValue(performance?.half_yearly_exam_marks)}</strong></div>
-            </div>
-            {performance && !classification && <div className="learning-status notice" role="status">No graded marks are available yet. Your learning path will be available after marks are recorded.</div>}
+            </div>}
+            {loadingPerformance && <div className="learning-status" role="status">Loading subject marks...</div>}
+            {performance && !classification && <div className="learning-status notice" role="status">No graded marks for this subject.</div>}
             <div className="learning-form-grid">
               <label>
                 <span>Subject</span>
                 <AppSelect
                   value={selectedSubject}
                   options={subjects.map((subject) => ({ value: subject.subject_id, label: subject.subject_name }))}
-                  disabled={!selectedClass || loadingSubjects}
-                  onChange={setSelectedSubject}
+                  disabled={!selectedClass || loadingSubjects || generatingPath || generatingContent}
+                  onChange={(value) => {
+                    clearSubjectResults();
+                    setSelectedChapter("");
+                    setChapters([]);
+                    setLoadingPerformance(Boolean(value));
+                    setSelectedSubject(value);
+                  }}
                   placeholder={loadingSubjects ? "Loading Subjects" : "Select Subject"}
                   ariaLabel="Select subject"
                   searchable
@@ -318,8 +336,8 @@ export default function AiLearningPathPage() {
                 <AppSelect
                   value={selectedChapter}
                   options={chapters.map((chapter) => ({ value: chapter.chapter_content_id, label: chapter.content_title }))}
-                  disabled={!selectedSubject || loadingChapters}
-                  onChange={setSelectedChapter}
+                  disabled={!selectedSubject || loadingChapters || generatingContent}
+                  onChange={(value) => { setSelectedChapter(value); setGeneratedContent(null); }}
                   placeholder={loadingChapters ? "Loading Chapters" : "Select Chapter"}
                   ariaLabel="Select chapter"
                   searchable
@@ -328,11 +346,14 @@ export default function AiLearningPathPage() {
             </div>
 
             <div className="quiz-submit-row">
-              <button className="soft-button" type="button" onClick={refreshPerformance} disabled={loadingPage}>Refresh Performance</button>
+              <button className="soft-button" type="button" onClick={() => {
+                clearSubjectResults();
+                setPerformanceRevision((revision) => revision + 1);
+              }} disabled={loadingPage || !selectedSubject || loadingPerformance || generatingPath || generatingContent}>Refresh Performance</button>
               <button className="primary-button" type="button" onClick={generateLearningPath} disabled={!classification || generatingPath || generatingContent}>
                 {generatingPath ? "Generating..." : "Generate Path"}
               </button>
-              <button className="primary-button" type="button" onClick={generateStudyContent} disabled={!classification || !selectedChapter || generatingContent || generatingPath}>
+              <button className="primary-button" type="button" onClick={generateStudyContent} disabled={!classification || !learningPath || !selectedChapter || generatingContent || generatingPath}>
                 {generatingContent ? "Generating..." : "Generate Content"}
               </button>
             </div>

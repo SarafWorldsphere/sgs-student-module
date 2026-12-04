@@ -21,6 +21,7 @@ async def fetch_analysis_rows(student_id: int, get_connection: Callable):
             assessment.assessment_date,
             assessment.max_marks,
             assessment.subject,
+            NULL::bigint AS subject_id,
             result.marks_obtained,
             COALESCE(
                 result.percentage,
@@ -49,6 +50,7 @@ async def fetch_analysis_rows(student_id: int, get_connection: Callable):
             COALESCE(response.completed_at, response.created_datetime)::date,
             response.total_marks,
             subject.subject_name,
+            response.subject_id,
             response.score,
             COALESCE(response.percentage, ROUND(response.score * 100 / NULLIF(response.total_marks, 0), 2)),
             'quiz:' || response.response_id::text,
@@ -84,7 +86,14 @@ def analysis_average(percentages):
     return round(sum(percentages) / len(percentages), 2) if percentages else None
 
 
-def summarize_learning_performance(student_id, rows):
+def summarize_learning_performance(student_id, rows, subject=None):
+    if subject is not None:
+        subject_name = subject["subject_name"].strip().casefold()
+        rows = [
+            row for row in rows
+            if (row["subject_id"] == subject["subject_id"] if row.get("subject_id") is not None
+                else row["subject"].strip().casefold() == subject_name)
+        ]
     percentages = [analysis_percentage(row) for row in rows]
     overall = analysis_average(percentages)
     metrics = {
