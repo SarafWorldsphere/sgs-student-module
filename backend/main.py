@@ -96,12 +96,14 @@ class LearningProfileInput(BaseModel):
 
 class PerformanceLearningPathInput(BaseModel):
     student_id: int = Field(..., ge=1)
+    subject_id: int | None = Field(default=None, ge=1)
 
 
 
 class StudyContentGenerationInput(BaseModel):
     student_id: int = Field(..., ge=1)
     chapter_content_id: int = Field(..., ge=1)
+    subject_id: int | None = Field(default=None, ge=1)
     classification: str | None = Field(default=None, max_length=40)
 
 
@@ -2070,9 +2072,24 @@ async def build_learning_profile_payload(profile: LearningProfileInput):
     return classification, path
 
 
-async def calculate_performance_summary(student_id: int) -> dict:
+async def calculate_performance_summary(student_id: int, subject=None) -> dict:
     rows = await fetch_analysis_rows(student_id, get_connection)
-    return summarize_learning_performance(student_id, rows)
+    return summarize_learning_performance(student_id, rows, subject)
+
+
+async def learning_path_subject(student, subject_id: int) -> dict:
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute("""
+                SELECT subject_id, subject_name
+                FROM sgs_subject_master
+                WHERE subject_id = %s AND class_id = %s
+                  AND NULLIF(BTRIM(subject_name), '') IS NOT NULL
+            """, (subject_id, student["class_id"]))
+            subject = await cursor.fetchone()
+    if subject is None:
+        raise HTTPException(404, detail="Subject not found in the student's class.")
+    return subject
 
 
 async def learning_path_student(request: IncomingRequest, student_id: int) -> dict:
@@ -2277,15 +2294,21 @@ async def get_student_progress(
 async def get_student_performance_summary(
     request: IncomingRequest,
     student_id: int = Query(..., ge=1),
+    subject_id: int | None = Query(None, ge=1),
 ):
-    await learning_path_student(request, student_id)
-    return await calculate_performance_summary(student_id)
+    student = await learning_path_student(request, student_id)
+    if subject_id is None:
+        return await calculate_performance_summary(student_id)
+    subject = await learning_path_subject(student, subject_id)
+    return await calculate_performance_summary(student_id, subject)
 
 
 @app.post("/learning-path/generate-overall")
 async def generate_overall_learning_path(payload: PerformanceLearningPathInput, request: IncomingRequest):
-    await learning_path_student(request, payload.student_id)
-    performance = await calculate_performance_summary(payload.student_id)
+    student = await learning_path_student(request, payload.student_id)
+    subject = await learning_path_subject(student, payload.subject_id) if payload.subject_id else None
+    performance = (await calculate_performance_summary(payload.student_id, subject) if subject
+                   else await calculate_performance_summary(payload.student_id))
     classification = performance["classification"]
     if classification is None:
         raise HTTPException(409, detail="No graded marks are available yet. Please try again after marks are recorded.")
@@ -2294,7 +2317,7 @@ async def generate_overall_learning_path(payload: PerformanceLearningPathInput, 
 
     try:
         path = await get_learning_path_generator().generate_path(
-            "Overall Performance",
+            subject["subject_name"] if subject else "Overall Performance",
             classification,
             metrics,
             user_email=await fetch_student_email(payload.student_id),
@@ -2314,10 +2337,7 @@ async def generate_overall_learning_path(payload: PerformanceLearningPathInput, 
 @app.post("/ai/generate-study-content")
 async def generate_study_content(payload: StudyContentGenerationInput, request: IncomingRequest):
     student = await learning_path_student(request, payload.student_id)
-    performance = await calculate_performance_summary(payload.student_id)
-    classification = performance["classification"]
-    if classification is None:
-        raise HTTPException(409, detail="No graded marks are available yet. Please try again after marks are recorded.")
+    subject = await learning_path_subject(student, payload.subject_id) if payload.subject_id else None
 
     query = """
         SELECT
@@ -2327,6 +2347,7 @@ async def generate_study_content(payload: StudyContentGenerationInput, request: 
         FROM sgs_chapter_content
         WHERE chapter_content_id = %s
           AND class_id = %s
+          AND (%s::bigint IS NULL OR subject_id = %s)
           AND full_text_content IS NOT NULL
           AND BTRIM(full_text_content) <> ''
         LIMIT 1;
@@ -2335,7 +2356,8 @@ async def generate_study_content(payload: StudyContentGenerationInput, request: 
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query, (payload.chapter_content_id, student["class_id"]))
+                await cursor.execute(query, (payload.chapter_content_id, student["class_id"],
+                                             payload.subject_id, payload.subject_id))
                 chapter = await cursor.fetchone()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
@@ -2348,13 +2370,19 @@ async def generate_study_content(payload: StudyContentGenerationInput, request: 
     if chapter is None:
         raise HTTPException(status_code=404, detail="Chapter content not found.")
 
+    performance = (await calculate_performance_summary(payload.student_id, subject) if subject
+                   else await calculate_performance_summary(payload.student_id))
+    classification = performance["classification"]
+    if classification is None:
+        raise HTTPException(409, detail="No graded marks are available yet. Please try again after marks are recorded.")
+
     chapter_text = str(chapter["full_text_content"])[:18000]
     prompt = f"""
         You are an expert school teacher. Generate personalized study content for a student.
 
         Learner type: {classification}
         Chapter title: {chapter["content_title"]}
-        Overall performance metrics:
+        Performance metrics for {subject["subject_name"] if subject else "all subjects"}:
         {json.dumps({key: performance[key] for key in [*LEARNING_TEST_CATEGORIES, "overall_score"]})}
 
         Return only valid JSON in this exact shape:

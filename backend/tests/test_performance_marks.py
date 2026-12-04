@@ -126,6 +126,32 @@ class GenerationApiTests(unittest.TestCase):
                                    "overall_score": 80})
         self.assertEqual(response.json()["performance"], summary)
 
+    def test_subject_path_excludes_marks_and_quizzes_from_other_subjects(self):
+        subject = {"subject_id": 5, "subject_name": "English"}
+        rows = [
+            {"title": "Weekly Test", "subject": " english ", "percentage": 32},
+            {"title": "Monthly Test", "subject": "Mathematics", "percentage": 96},
+            {"title": "Quiz", "subject": "English", "subject_id": 5, "percentage": 48, "attempt_key": "quiz:1"},
+            {"title": "Quiz", "subject": "English", "subject_id": 7, "percentage": 100, "attempt_key": "quiz:2"},
+        ]
+        generator = SimpleNamespace(generate_path=AsyncMock(return_value={"track_title": "Slow Reader Material"}))
+        with (
+            patch.object(main, "learning_path_subject", AsyncMock(return_value=subject)),
+            patch.object(main, "fetch_analysis_rows", AsyncMock(return_value=rows)),
+            patch.object(main, "fetch_student_email", AsyncMock(return_value="student@gmail.com")),
+            patch.object(main, "get_learning_path_generator", return_value=generator),
+        ):
+            marks = self.client.get("/student-performance-summary?student_id=1&subject_id=5")
+            path = self.client.post("/learning-path/generate-overall", json={"student_id": 1, "subject_id": 5})
+        self.assertEqual(marks.status_code, 200, marks.text)
+        self.assertEqual(path.status_code, 200, path.text)
+        self.assertEqual(marks.json(), path.json()["performance"])
+        self.assertEqual(marks.json()["classification"], "Slow Reader")
+        self.assertEqual(marks.json()["weekly_test_marks"], 32)
+        self.assertIsNone(marks.json()["monthly_test_marks"])
+        self.assertEqual(marks.json()["overall_score"], 40)
+        self.assertEqual(generator.generate_path.await_args.args[0], "English")
+
     def test_ungraded_student_does_not_call_ai(self):
         with patch.object(main, "calculate_performance_summary", AsyncMock(return_value=main.summarize_learning_performance(1, []))), \
              patch.object(main, "get_learning_path_generator") as generator:
