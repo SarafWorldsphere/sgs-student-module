@@ -225,8 +225,9 @@ class ApiRegressionTests(unittest.TestCase):
     def test_student_analysis_factory_stays_synchronous(self):
         self.pool.conn.fetchone.return_value = {'student_id': 1, 'full_name': 'Demo', 'student_email': 'test@example.com',
                                                'class_id': 8, 'class_name': '8', 'section': 'A', 'roll_no': '1', 'admission_no': 'T1'}
-        with TestClient(main.app) as client:
-            response = client.get('/student-analysis', params={'email': 'test@example.com'})
+        with patch('main.verify_student_session', return_value='test@example.com'):
+            with TestClient(main.app) as client:
+                response = client.get('/student-analysis', headers={'Cookie': 'authjs.session-token=test-session'})
         self.assertEqual(response.status_code, 200)
         self.pool.conn.fetchall.assert_awaited_once()
 

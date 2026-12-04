@@ -75,8 +75,17 @@ def marks_classification(metrics, config=CONFIG):
     if not available:
         return None, None
     score = sum(available) / len(available)
-    classification = "Fast Reader" if score >= config["fast_reader_minimum"] else "Average Reader" if score >= config["average_reader_minimum"] else "Slow Reader"
-    return classification, round(score, 2)
+    return classify_score(score, config), round(score, 2)
+
+
+def classify_score(score, config=CONFIG):
+    if score is None:
+        return None
+    if score >= config["fast_reader_minimum"]:
+        return "Fast Reader"
+    if score >= config["average_reader_minimum"]:
+        return "Average Reader"
+    return "Slow Reader"
 
 
 def summarize_rows(student_id, mark_rows, assessment_rows, assignment_rows, quiz_rows, config=CONFIG):
