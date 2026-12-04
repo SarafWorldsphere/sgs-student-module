@@ -1,18 +1,17 @@
 import { NextResponse } from "next/server";
 
-function redirectToLogin() {
-  const loginUrl = process.env.NEXT_PUBLIC_LOGIN_URL || "/";
-  return new NextResponse(null, {
-    status: 307,
-    headers: { Location: loginUrl, "Cache-Control": "no-store" },
-  });
+function redirectToLogin(request) {
+  const loginUrl = new URL(process.env.NEXT_PUBLIC_LOGIN_URL?.trim() || "/", request.url);
+  const response = NextResponse.redirect(loginUrl);
+  response.headers.set("Cache-Control", "no-store");
+  return response;
 }
 
 export async function middleware(request) {
   const hasSessionCookie = request.cookies.getAll().some(({ name, value }) =>
     /^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/.test(name) && value
   );
-  if (!hasSessionCookie) return redirectToLogin();
+  if (!hasSessionCookie) return redirectToLogin(request);
 
   const profileUrl = process.env.STUDENT_PROFILE_AUTH_URL ||
     "http://127.0.0.1:8004/students/current";
@@ -25,7 +24,7 @@ export async function middleware(request) {
     });
     await response.body?.cancel();
     if (response.ok) return NextResponse.next();
-    if ([401, 403, 404].includes(response.status)) return redirectToLogin();
+    if ([401, 403, 404].includes(response.status)) return redirectToLogin(request);
   } catch {
     // A verification failure must leave the dashboard closed.
   }
