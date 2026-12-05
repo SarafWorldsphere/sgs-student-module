@@ -252,8 +252,14 @@ export default function AssignmentsPage() {
         </div>
         <div className="submit-row">
           <div>
-            <p>{selectedFile ? `Selected: ${selectedFile.name} (${formatFileSize(selectedFile.size)})` : selectedAssignment?.submitted_file_name ? `Uploaded: ${selectedAssignment.submitted_file_name}` : "No file uploaded yet"}</p>
-            <p>Last submitted: {formatDateTime(selectedAssignment?.submitted_at)}</p>
+            {selectedFile ? (
+              <p>Selected: {selectedFile.name} ({formatFileSize(selectedFile.size)})</p>
+            ) : selectedAssignment?.submitted_file_name && (
+              <p>Uploaded: {selectedAssignment.submitted_file_name}</p>
+            )}
+            {selectedAssignment?.submitted_at && (
+              <p>Last submitted: {formatDateTime(selectedAssignment.submitted_at)}</p>
+            )}
           </div>
           <button className="primary-button" type="button" onClick={handleSubmitAssignment} disabled={!selectedAssignment || !selectedFile || saving}>
             {saving ? "Submitting..." : selectedAssignment?.submitted_at ? "Resubmit Assignment" : "Submit Assignment"}

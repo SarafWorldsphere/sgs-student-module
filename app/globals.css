@@ -301,7 +301,7 @@ button {
 .login-updates-ticker {
   min-height: 52px;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) 42px;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: stretch;
   overflow: hidden;
   border-top: 1px solid rgba(96, 165, 250, 0.34);
@@ -319,7 +319,7 @@ button {
   padding: 0 18px 0 24px;
   background: linear-gradient(135deg, #1266d6, #0d4da7);
   box-shadow: 12px 0 24px rgba(5, 12, 35, 0.34);
-  font-size: 13px;
+  font-size: 15px;
   white-space: nowrap;
 }
 
@@ -353,7 +353,7 @@ button {
   align-items: center;
   padding: 0 24px;
   color: #b9c7e8;
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 700;
 }
 
@@ -376,7 +376,7 @@ button {
   border-radius: 999px;
   background: rgba(249, 115, 22, 0.17);
   color: #ffb06b;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 900;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -385,19 +385,8 @@ button {
 .login-update-ticker-item.result .login-update-ticker-type { background: rgba(34, 197, 94, 0.15); color: #77e59c; }
 .login-update-ticker-item.notice .login-update-ticker-type { background: rgba(139, 92, 246, 0.18); color: #c3a9ff; }
 
-.login-update-ticker-title { font-size: 13px; font-weight: 800; }
-.login-update-ticker-item time { color: #9fadd0; font-size: 11px; font-weight: 700; }
-
-.login-updates-ticker-close {
-  position: relative;
-  z-index: 2;
-  border: 0;
-  border-left: 1px solid rgba(148, 163, 184, 0.24);
-  background: #101a42;
-  color: #cbd5ef;
-  font-size: 24px;
-  cursor: pointer;
-}
+.login-update-ticker-title { font-size: 15px; font-weight: 800; }
+.login-update-ticker-item time { color: #9fadd0; font-size: 13px; font-weight: 700; }
 
 @keyframes login-update-scroll {
   from { transform: translateX(0); }
@@ -415,13 +404,13 @@ button {
 }
 
 @media (max-width: 640px) {
-  .login-updates-ticker { min-height: 46px; grid-template-columns: auto minmax(0, 1fr) 36px; }
+  .login-updates-ticker { min-height: 46px; }
   .login-updates-ticker-label { padding: 0 12px; }
   .login-updates-ticker-label strong { font-size: 0; }
-  .login-updates-ticker-label strong::after { content: "Updates"; font-size: 11px; }
+  .login-updates-ticker-label strong::after { content: "Updates"; font-size: 13px; }
   .login-updates-ticker-track { min-height: 46px; }
   .login-update-ticker-item { gap: 7px; padding: 0 18px; }
-  .login-update-ticker-title { font-size: 12px; }
+  .login-update-ticker-title { font-size: 14px; }
   .login-update-ticker-item time { display: none; }
 }
 
@@ -1920,7 +1909,7 @@ button {
 .mock-test-kicker {
   display: inline-block;
   margin-bottom: 9px;
-  color: #6d35d5;
+  color: #c4abff;
   font-size: 14px;
   font-weight: 900;
   letter-spacing: 0.06em;
@@ -1954,12 +1943,12 @@ button {
 }
 
 .mock-test-instructions strong {
-  color: #5223b5;
+  color: #ddcbff;
   font-size: 24px;
 }
 
 .mock-test-instructions span {
-  color: #53617d;
+  color: #ced9ed;
   font-size: 13px;
   font-weight: 700;
 }
@@ -5331,7 +5320,7 @@ button {
   margin-bottom: 18px; padding: 24px 28px; border: 1px solid rgba(96, 165, 250, .45);
   border-radius: 14px; background: linear-gradient(135deg, rgba(30, 64, 175, .2), rgba(15, 23, 42, .35));
 }
-.progress-report-header h1 { margin: 5px 0; font-size: 30px; }
+.progress-report-header h1 { margin: 5px 0; color: #f8fafc; font-size: 30px; }
 .progress-report-header p { margin: 0; color: #b7c4e2; }
 .progress-report-kicker { color: #60a5fa; font-weight: 800; }
 .progress-overall-score { display: grid; min-width: 150px; text-align: center; }
@@ -5344,7 +5333,7 @@ button {
 .progress-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
 .progress-summary-card { display: grid; gap: 7px; min-width: 0; padding: 20px; border: 1px solid rgba(100, 116, 139, .55); border-radius: 12px; background: rgba(15, 23, 42, .55); }
 .progress-summary-card span { color: #a8b5d2; font-weight: 700; }
-.progress-summary-card strong { font-size: 24px; overflow-wrap: anywhere; }
+.progress-summary-card strong { color: #f8fafc; font-size: 24px; overflow-wrap: anywhere; }
 .progress-summary-card small { color: #94a3b8; }
 .progress-summary-card.positive strong { color: #4ade80; }
 .progress-summary-card.attention strong { color: #fbbf24; }
@@ -5405,7 +5394,14 @@ button {
 .learning-path-page .learning-marks-grid span { color: #cbd5e1; }
 .learning-path-page .learning-marks-grid strong { display: block; margin-top: 8px; color: #f8fafc; }
 .learning-path-page .learning-scoring-note { max-width: none; margin: 14px 0 0; color: #cbd5e1; font-size: 13px; line-height: 1.7; }
-.learning-path-page .primary-button:disabled { opacity: .55; cursor: not-allowed; }
+.learning-path-page .quiz-submit-row .primary-button:disabled,
+.learning-path-page .quiz-submit-row .soft-button:disabled {
+  opacity: 1;
+  border-color: #526681;
+  background: #27354d;
+  color: #c2d0e5;
+  cursor: not-allowed;
+}
 @media (max-width: 680px) {
   .learning-path-page .learning-marks-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .learning-path-page .learning-form-grid { grid-template-columns: minmax(0, 1fr); }
