@@ -1,18 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { getApiBaseUrl } from "./api-base-url";
 import { getLoggedInUserEmail } from "./login-session";
 import { loadStudentNotifications } from "./student-notifications";
 
 import { formatDate } from "./display-date.mjs";
 
-const API_BASE_URL = getApiBaseUrl();
-
 export default function LoginUpdatePopup({ enabled = true }) {
-  const [visible, setVisible] = useState(true);
   const [updates, setUpdates] = useState([]);
-  const [studentIdentity, setStudentIdentity] = useState("");
   const [loading, setLoading] = useState(enabled);
 
   useEffect(() => {
@@ -24,7 +19,6 @@ export default function LoginUpdatePopup({ enabled = true }) {
       try {
         const email = await getLoggedInUserEmail();
         if (!email) throw new Error("Logged-in student identity is unavailable.");
-        if (!cancelled) setStudentIdentity(email);
 
         const data = await loadStudentNotifications(email);
 
@@ -54,28 +48,13 @@ export default function LoginUpdatePopup({ enabled = true }) {
     return () => { cancelled = true; };
   }, [enabled]);
 
-  if (!enabled || !visible || (!loading && updates.length === 0)) return null;
+  if (!enabled || (!loading && updates.length === 0)) return null;
 
   const tickerCharacterCount = updates.reduce(
     (total, update) => total + update.label.length + update.title.length + update.meta.length,
     0
   );
   const tickerDuration = Math.max(75, Math.round(tickerCharacterCount * 0.24));
-
-  async function dismissUpdates() {
-    const notificationIds = updates.map((update) => update.id);
-    setVisible(false);
-    if (!studentIdentity || notificationIds.length === 0) return;
-    try {
-      await fetch(`${API_BASE_URL}/notifications/read`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: studentIdentity, notification_ids: notificationIds })
-      });
-    } catch {
-      // The popup remains dismissible even if read-state persistence temporarily fails.
-    }
-  }
 
   return (
     <section className="login-updates-ticker" aria-label="Latest student updates">
@@ -98,7 +77,6 @@ export default function LoginUpdatePopup({ enabled = true }) {
         )}
       </div>
 
-      <button className="login-updates-ticker-close" type="button" aria-label="Hide latest updates" onClick={dismissUpdates}>&times;</button>
     </section>
   );
 }
