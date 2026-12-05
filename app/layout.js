@@ -3,7 +3,7 @@ import DashboardShell from "./dashboard-shell";
 import { LanguageProvider } from "./i18n";
 
 export const metadata = {
-  title: "SWAIS Dashboard",
+  title: "Student Dashboard",
   description: "Student dashboard"
 };
 

@@ -5,24 +5,9 @@ import { getApiBaseUrl } from "./api-base-url";
 import { getLoggedInUserEmail } from "./login-session";
 import { loadStudentNotifications } from "./student-notifications";
 
+import { formatDate as formatNoticeDate } from "./display-date.mjs";
+
 const API_BASE_URL = getApiBaseUrl();
-
-function formatNoticeDate(dateValue) {
-  if (!dateValue) {
-    return "-";
-  }
-
-  const date = new Date(dateValue);
-  if (Number.isNaN(date.getTime())) {
-    return "-";
-  }
-
-  return date.toLocaleDateString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric"
-  });
-}
 
 function getPriorityLabelClass(priority) {
   if (priority === "high") {
