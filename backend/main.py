@@ -1,8 +1,11 @@
+from contextvars import ContextVar
+from hmac import compare_digest
 import os
 import json
 import base64
 import logging
 import mimetypes
+import re
 import unicodedata
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
@@ -18,6 +21,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request as IncomingRequest
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from student_sso import COOKIE_NAME, TOKEN_SECONDS, StudentExchange, issue_token, read_token, signing_key as student_jwt_signing_key
 from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -50,6 +55,85 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="SGS Chapter Content API", lifespan=lifespan)
+
+
+student_session_id: ContextVar[int | None] = ContextVar("student_session_id", default=None)
+
+
+@app.middleware("http")
+async def authenticate_student_api(request: IncomingRequest, call_next):
+    if (os.getenv("STUDENT_JWT_REQUIRED", "").lower() != "true"
+        or request.method == "OPTIONS"
+        or request.url.path in {"/health", "/health/db", "/auth/sso-token"}):
+        return await call_next(request)
+
+    authorization = request.headers.get("authorization")
+    scheme, _, bearer = (authorization or "").partition(" ")
+    token = bearer if scheme.lower() == "bearer" else request.cookies.get(COOKIE_NAME)
+    if scheme.lower() != "bearer" and not any(
+        value and re.fullmatch(r"(?:__Secure-)?authjs\.session-token(?:\.\d+)?", name)
+        for name, value in request.cookies.items()
+    ):
+        token = None
+    try:
+        if not token:
+            raise HTTPException(401, "Student sign-in is required.")
+        context = student_session_id.set(read_token(token))
+    except HTTPException as error:
+        return JSONResponse({"detail": error.detail}, status_code=error.status_code,
+                            headers={"Cache-Control": "no-store"})
+    try:
+        return await call_next(request)
+    finally:
+        student_session_id.reset(context)
+
+
+def enforce_student_id(requested_id: int) -> None:
+    current_id = student_session_id.get()
+    if current_id is not None and requested_id != current_id:
+        raise HTTPException(403, "Student access is required.")
+
+
+@app.post("/auth/sso-token")
+async def exchange_student_sso(payload: StudentExchange, request: IncomingRequest):
+    secret = os.getenv("STUDENT_SSO_EXCHANGE_SECRET", "")
+    if len(secret.encode()) < 32:
+        raise HTTPException(503, "Student SSO is not configured.")
+    received = request.headers.get("x-sso-secret", "")
+    if not compare_digest(received.encode(), secret.encode()):
+        raise HTTPException(403, "Student SSO exchange refused.")
+    student_jwt_signing_key()
+    identifier = payload.identifier.strip()
+    if payload.method == "phone":
+        identifier = re.sub(r"[^0-9]", "", identifier)
+        if len(identifier) == 12 and identifier.startswith("91"):
+            identifier = identifier[2:]
+        if len(identifier) != 10:
+            raise HTTPException(400, "Invalid Student phone number.")
+    query = r"""
+        SELECT student.student_id, student.full_name, student.section,
+               COALESCE(NULLIF(BTRIM(class_master.class_name), ''), student.class_name) AS class_name
+        FROM sgs_student_master student
+        LEFT JOIN sgs_class_master class_master ON class_master.class_id = student.class_id
+        WHERE COALESCE(student.record_status, 'Active') = 'Active'
+          AND CASE WHEN %s = 'phone' THEN
+              REGEXP_REPLACE(COALESCE(student.student_phone::text, ''), '[^0-9]', '', 'g')
+              IN (%s, '91' || %s)
+              ELSE LOWER(BTRIM(student.student_email)) = LOWER(%s) END
+          AND (%s::bigint IS NULL OR student.student_id = %s)
+        ORDER BY student.full_name, student.student_id
+    """
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(query, (payload.method, identifier, identifier, identifier,
+                                         payload.student_id, payload.student_id))
+            students = await cursor.fetchall()
+    if not students:
+        raise HTTPException(403, "No active Student profile matches the verified account.")
+    result = {"students": students} if len(students) > 1 else {
+        "access_token": issue_token(students[0]["student_id"]), "expires_in": TOKEN_SECONDS,
+    }
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 def get_cors_origins() -> list[str]:
@@ -261,6 +345,9 @@ async def fetch_current_student_record(student_email: str | None = None) -> dict
             )
         )
     """ if student_email else ""
+    token_student_id = student_session_id.get()
+    if token_student_id is not None:
+        identity_filter = "AND student.student_id = %s"
     query = f"""
         SELECT
             student.student_id,
@@ -285,7 +372,8 @@ async def fetch_current_student_record(student_email: str | None = None) -> dict
 
     async with get_connection() as connection:
         async with connection.cursor(row_factory=dict_row) as cursor:
-            await cursor.execute(query, (student_email, student_email, student_email) if student_email else ())
+            values = (student_email, student_email, student_email) if student_email else ()
+            await cursor.execute(query, (token_student_id,) if token_student_id is not None else values)
             student = await cursor.fetchone()
 
     if student is None:
@@ -580,6 +668,9 @@ def verify_student_session(cookie: str) -> str:
 
 
 async def get_verified_student_identity(request: IncomingRequest) -> str:
+    if student_session_id.get() is not None:
+        student = await fetch_current_student_record()
+        return student["student_email"] or student["student_phone"] or str(student["student_id"])
     cookie = request.headers.get("cookie")
     if not cookie:
         raise HTTPException(status_code=401, detail="Student sign-in is required.")
@@ -596,6 +687,16 @@ async def get_current_student(request: IncomingRequest):
     identity = await get_verified_student_identity(request)
     try:
         student = await fetch_current_student_record(identity)
+        if student_session_id.get() is not None and request.cookies.get(COOKIE_NAME):
+            portal_identity = await run_in_threadpool(verify_student_session, request.headers.get("cookie", ""))
+            if "@" in portal_identity:
+                matches = portal_identity.strip().casefold() == (student["student_email"] or "").strip().casefold()
+            else:
+                phone = re.sub(r"[^0-9]", "", portal_identity)
+                stored = re.sub(r"[^0-9]", "", str(student["student_phone"] or ""))
+                matches = len(phone) >= 10 and phone[-10:] == stored[-10:]
+            if not matches:
+                raise HTTPException(401, "Student session does not match the signed-in account.")
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
             status_code=500,
@@ -1128,6 +1229,8 @@ async def get_quiz_chapters(
 async def get_notices(
     student_class: str | None = Query(default=None, min_length=1),
 ):
+    if student_session_id.get() is not None:
+        student_class = (await fetch_current_student_record())["class_name"]
     filters = ["COALESCE(record_status, 'Active') = 'Active'"]
     params: list[str] = []
 
@@ -1173,22 +1276,6 @@ async def get_notices(
 
 @app.get("/notifications")
 async def get_notifications(email: str = Query(..., min_length=3, max_length=150)):
-    student_query = """
-        SELECT
-            student.student_id,
-            student.class_id,
-            student.student_email,
-            COALESCE(NULLIF(BTRIM(class_master.class_name), ''), NULLIF(BTRIM(student.class_name), ''), student.class_id::text) AS class_name
-        FROM sgs_student_master student
-        LEFT JOIN sgs_class_master class_master
-          ON class_master.class_id = student.class_id
-        WHERE COALESCE(student.record_status, 'Active') = 'Active'
-          AND LOWER(BTRIM(student.student_email)) = LOWER(BTRIM(%s))
-        ORDER BY
-            CASE WHEN student.admission_no IS NULL THEN 1 ELSE 0 END,
-            student.student_id DESC
-        LIMIT 1;
-    """
     assignment_query = """
         SELECT
             a.assignment_id,
@@ -1262,13 +1349,9 @@ async def get_notifications(email: str = Query(..., min_length=3, max_length=150
     """
 
     try:
+        student = await fetch_current_student_record(email)
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(student_query, (email,))
-                student = await cursor.fetchone()
-                if student is None:
-                    raise HTTPException(status_code=404, detail="No active student found.")
-
                 await cursor.execute(assignment_query, (student["class_id"], date.today() + timedelta(days=7)))
                 assignment_rows = await cursor.fetchall()
 
@@ -2059,6 +2142,7 @@ async def translate_text_batch(payload: TextTranslationBatchInput):
 
 
 async def build_learning_profile_payload(profile: LearningProfileInput):
+    enforce_student_id(profile.student_id)
     classification = classify_reader(
         profile.reading_time_minutes,
         profile.quiz_score,
@@ -2663,6 +2747,7 @@ async def get_student_learning_profile(
     student_id: int = Query(..., ge=1),
     chapter_id: int = Query(..., ge=1),
 ):
+    enforce_student_id(student_id)
     query = """
         SELECT *
         FROM sgs_student_learning_profiles
