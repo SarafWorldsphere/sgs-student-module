@@ -6,20 +6,17 @@ import { getApiBaseUrl } from "./api-base-url";
 import { getLoggedInUserEmail } from "./login-session";
 
 const API_BASE_URL = getApiBaseUrl();
-const DEFAULT_CLASS_ID = process.env.NEXT_PUBLIC_DEFAULT_CLASS_ID || "18";
-const DEFAULT_CLASS_LABEL = process.env.NEXT_PUBLIC_DEFAULT_CLASS_LABEL || "Class 8";
 
 export default function ChapterSelector({ showReader = false }) {
-  const [selectedClass, setSelectedClass] = useState("");
+  const [studentClassId, setStudentClassId] = useState("");
   const [selectedSubject, setSelectedSubject] = useState("");
   const [selectedChapter, setSelectedChapter] = useState("");
   const [studentEmail, setStudentEmail] = useState("");
-  const [classes, setClasses] = useState([]);
   const [subjects, setSubjects] = useState([]);
   const [chapters, setChapters] = useState([]);
   const [chapterContent, setChapterContent] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [loadingClasses, setLoadingClasses] = useState(true);
+  const [loadingStudentClass, setLoadingStudentClass] = useState(true);
   const [loadingSubjects, setLoadingSubjects] = useState(true);
   const [loadingChapters, setLoadingChapters] = useState(false);
   const [error, setError] = useState("");
@@ -57,52 +54,40 @@ export default function ChapterSelector({ showReader = false }) {
   useEffect(() => {
     let cancelled = false;
 
-    async function loadClassesForStudent() {
-      setLoadingClasses(true);
+    async function loadStudentClass() {
+      setLoadingStudentClass(true);
       setError("");
 
       try {
         const email = await getLoggedInUserEmail();
         if (!email) throw new Error("Logged-in student email is unavailable.");
-        const emailParams = new URLSearchParams({ email });
-        const [classesResponse, studentResponse] = await Promise.all([
-          fetch(`${API_BASE_URL}/classes?${emailParams.toString()}`),
-          fetch(`${API_BASE_URL}/students/current?${emailParams.toString()}`)
-        ]);
-        const classesData = await classesResponse.json().catch(() => ({}));
-        const studentData = await studentResponse.json().catch(() => ({}));
-
-        if (!classesResponse.ok) {
-          throw new Error(typeof classesData.detail === "string" ? classesData.detail : "Unable to load classes.");
+        const response = await fetch(`${API_BASE_URL}/students/current`, {
+          credentials: "include",
+          cache: "no-store"
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load student class.");
         }
-        if (!studentResponse.ok) {
-          throw new Error(typeof studentData.detail === "string" ? studentData.detail : "Unable to load student class.");
+        if (!data.student?.class_id) {
+          throw new Error("No class is assigned to this student.");
         }
-
-        const availableClasses = Array.isArray(classesData.classes) ? classesData.classes : [];
-        const currentClassId = studentData.student?.class_id || DEFAULT_CLASS_ID;
-        const selectedClassId = availableClasses.some((classItem) => String(classItem.class_id) === String(currentClassId))
-          ? String(currentClassId)
-          : String(availableClasses[0]?.class_id || "");
-
         if (!cancelled) {
           setStudentEmail(email);
-          setClasses(availableClasses);
-          setSelectedClass(selectedClassId);
+          setStudentClassId(String(data.student.class_id));
         }
       } catch (loadError) {
         if (!cancelled) {
-          setError(loadError.message || "Unable to load classes.");
-          setClasses([]);
+          setError(loadError.message || "Unable to load student class.");
         }
       } finally {
         if (!cancelled) {
-          setLoadingClasses(false);
+          setLoadingStudentClass(false);
         }
       }
     }
 
-    loadClassesForStudent();
+    loadStudentClass();
 
     return () => {
       cancelled = true;
@@ -113,7 +98,7 @@ export default function ChapterSelector({ showReader = false }) {
     let cancelled = false;
 
     async function loadSubjectsForClass() {
-      if (!selectedClass || !studentEmail) {
+      if (!studentClassId || !studentEmail) {
         setSubjects([]);
         setSelectedSubject("");
         setChapters([]);
@@ -131,7 +116,7 @@ export default function ChapterSelector({ showReader = false }) {
       setChapterContent(null);
 
       try {
-        const params = new URLSearchParams({ class_id: selectedClass, email: studentEmail });
+        const params = new URLSearchParams({ class_id: studentClassId, email: studentEmail });
         const response = await fetch(`${API_BASE_URL}/subjects?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
 
@@ -159,13 +144,13 @@ export default function ChapterSelector({ showReader = false }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedClass, studentEmail]);
+  }, [studentClassId, studentEmail]);
 
   useEffect(() => {
     let cancelled = false;
 
     async function loadChaptersForSubject() {
-      if (!selectedClass || !selectedSubject || !studentEmail) {
+      if (!studentClassId || !selectedSubject || !studentEmail) {
         setChapters([]);
         setSelectedChapter("");
         return;
@@ -179,7 +164,7 @@ export default function ChapterSelector({ showReader = false }) {
 
       try {
         const params = new URLSearchParams({
-          class_id: selectedClass,
+          class_id: studentClassId,
           subject_id: selectedSubject,
           email: studentEmail
         });
@@ -210,7 +195,7 @@ export default function ChapterSelector({ showReader = false }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedSubject, selectedClass, studentEmail]);
+  }, [selectedSubject, studentClassId, studentEmail]);
 
   useEffect(() => {
     if (speechSupported) {
@@ -364,25 +349,11 @@ export default function ChapterSelector({ showReader = false }) {
     <>
       <form className="chapter-selector chapter-page-selector" aria-label="Chapter selection" onSubmit={handleSubmit}>
         <AppSelect
-          value={selectedClass}
-          options={classes.map((classItem) => {
-            const sectionLabel = classItem.section_name ? ` - ${classItem.section_name}` : "";
-            const yearLabel = classItem.academic_year ? ` (${classItem.academic_year})` : "";
-            return { value: classItem.class_id, label: `${classItem.class_name}${sectionLabel}${yearLabel}` };
-          })}
-          ariaLabel="Select class"
-          onChange={setSelectedClass}
-          disabled={loadingClasses}
-          placeholder={loadingClasses ? "Loading Classes..." : "Select Class..."}
-          searchable
-          className="chapter-app-select"
-        />
-        <AppSelect
           value={selectedSubject}
           options={subjects.map((subject) => ({ value: subject.subject_id, label: subject.subject_name }))}
           ariaLabel="Select subject"
           onChange={setSelectedSubject}
-          disabled={!selectedClass || loadingSubjects}
+          disabled={!studentClassId || loadingSubjects}
           placeholder={loadingSubjects ? "Loading Subjects..." : "Select Subject..."}
           searchable
           className="chapter-app-select"
@@ -400,7 +371,7 @@ export default function ChapterSelector({ showReader = false }) {
           searchable
           className="chapter-app-select chapter-title-app-select"
         />
-        <button type="submit" disabled={loading || loadingClasses || loadingSubjects || loadingChapters}>
+        <button type="submit" disabled={!selectedChapter || loading || loadingStudentClass || loadingSubjects || loadingChapters}>
           {loading ? "Loading" : "Go"}
         </button>
       </form>
