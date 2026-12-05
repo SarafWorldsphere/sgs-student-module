@@ -6,6 +6,8 @@ import AppSelect from "../app-select";
 import DashboardShell from "../dashboard-shell";
 import { getLoggedInUserEmail } from "../login-session";
 
+import { formatDate } from "../display-date.mjs";
+
 const API_BASE_URL = getApiBaseUrl();
 
 function percentage(value) {
@@ -14,11 +16,6 @@ function percentage(value) {
 
 function score(value) {
   return value == null ? "-" : Number(value).toLocaleString("en-IN", { maximumFractionDigits: 2 });
-}
-
-function formatDate(value) {
-  if (!value) return "-";
-  return new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(value));
 }
 
 export default function ProgressPage() {

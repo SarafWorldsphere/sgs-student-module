@@ -172,7 +172,7 @@ function DashboardShellFrame({ children }) {
   const [showLogoutConfirmation, setShowLogoutConfirmation] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-  const studentName = student?.full_name || "Student";
+  const firstName = student?.full_name?.trim().split(/\s+/)[0] || "Student";
   const admissionNo = student?.admission_no || "-";
   const rollNo = student?.roll_no || "-";
   const className = student?.class_name || (student?.class_id ? `Class ${student.class_id}` : "-");
@@ -286,8 +286,8 @@ function DashboardShellFrame({ children }) {
           <div className="student-card">
             <Avatar />
             <div className="student-info">
-              <p>Welcome back,</p>
-              <h1>{studentName}</h1>
+              <h1>Hey {firstName}! 👋</h1>
+              <p>Ready to crush today's goals?</p>
               <div className="chips">
                 <span>Roll No.: {rollNo}</span>
                 <span>Admission No.: {admissionNo}</span>

@@ -5,14 +5,9 @@ import { getApiBaseUrl } from "./api-base-url";
 import { getLoggedInUserEmail } from "./login-session";
 import { loadStudentNotifications } from "./student-notifications";
 
-const API_BASE_URL = getApiBaseUrl();
+import { formatDate } from "./display-date.mjs";
 
-function formatNoticeDate(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleDateString("en-IN", { day: "2-digit", month: "short" });
-}
+const API_BASE_URL = getApiBaseUrl();
 
 export default function LoginUpdatePopup({ enabled = true }) {
   const [visible, setVisible] = useState(true);
@@ -43,8 +38,8 @@ export default function LoginUpdatePopup({ enabled = true }) {
               label: isAssignment ? "Assignment" : isResult ? "Result" : "Notice",
               title: [item.title, item.message || item.body].filter(Boolean).join(" — ") || (isAssignment ? "New assignment" : isResult ? "New result" : "New notice"),
               meta: isAssignment
-                ? [item.status, formatNoticeDate(item.due_date)].filter(Boolean).join(" · ")
-                : formatNoticeDate(isResult ? item.assessment_date : item.notice_date)
+                ? [item.status, formatDate(item.due_date, "")].filter(Boolean).join(" · ")
+                : formatDate(isResult ? item.assessment_date : item.notice_date, "")
             };
           }));
         }

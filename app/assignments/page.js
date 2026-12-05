@@ -8,6 +8,8 @@ import StudyTabs from "../study-tabs";
 import { filterAssignments, isCompleted, sortAssignments } from "./assignment-list.mjs";
 import styles from "./assignment-list.module.css";
 
+import { formatDate, formatDateTime } from "../display-date.mjs";
+
 const API_BASE_URL = getApiBaseUrl();
 const maxFileSize = 10 * 1024 * 1024;
 const allowedTypes = new Set([
@@ -17,32 +19,6 @@ const allowedTypes = new Set([
   "image/jpeg",
   "image/png"
 ]);
-
-function formatDate(value) {
-  if (!value) {
-    return "-";
-  }
-
-  return new Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric"
-  }).format(new Date(value));
-}
-
-function formatDateTime(value) {
-  if (!value) {
-    return "-";
-  }
-
-  return new Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit"
-  }).format(new Date(value));
-}
 
 function formatFileSize(size) {
   if (!size) {
