@@ -45,6 +45,8 @@ async function handleLogout() {
   const loginServiceUrl = getLoginServiceUrl();
 
   try {
+    await fetch(`${loginServiceUrl}/api/sso-token`, { method: "DELETE", credentials: "include" })
+      .catch(() => {});
     const csrfResponse = await fetch(`${loginServiceUrl}/api/auth/csrf`, {
       credentials: "include"
     });
