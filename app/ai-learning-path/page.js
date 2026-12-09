@@ -55,20 +55,21 @@ export default function AiLearningPathPage() {
   const [performanceRevision, setPerformanceRevision] = useState(0);
   const [loadingPerformance, setLoadingPerformance] = useState(false);
   const [subjects, setSubjects] = useState([]);
-  const [chapters, setChapters] = useState([]);
   const selectedClass = student?.class_id ? String(student.class_id) : "";
   const [selectedSubject, setSelectedSubject] = useState("");
-  const [selectedChapter, setSelectedChapter] = useState("");
   const [learningPath, setLearningPath] = useState(null);
-  const [generatedContent, setGeneratedContent] = useState(null);
+  const [openedPath, setOpenedPath] = useState(null);
+  const [savingPath, setSavingPath] = useState(false);
+  const [showSaved, setShowSaved] = useState(false);
+  const [savedPaths, setSavedPaths] = useState(null);
+  const [loadingSavedPaths, setLoadingSavedPaths] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [loadingPage, setLoadingPage] = useState(true);
   const [loadingSubjects, setLoadingSubjects] = useState(false);
-  const [loadingChapters, setLoadingChapters] = useState(false);
   const [generatingPath, setGeneratingPath] = useState(false);
-  const [generatingContent, setGeneratingContent] = useState(false);
 
+  const visiblePath = learningPath || openedPath;
   const classification = performance?.classification || null;
 
   useEffect(() => {
@@ -120,9 +121,6 @@ export default function AiLearningPathPage() {
       setLoadingSubjects(true);
       setSubjects([]);
       setSelectedSubject("");
-      setChapters([]);
-      setSelectedChapter("");
-      setGeneratedContent(null);
 
       try {
         const params = new URLSearchParams({ class_id: selectedClass, email: studentEmail });
@@ -149,49 +147,6 @@ export default function AiLearningPathPage() {
   }, [selectedClass, studentEmail]);
 
   useEffect(() => {
-    let cancelled = false;
-
-    async function loadChapters() {
-      if (!selectedClass || !selectedSubject || !studentEmail) {
-        setChapters([]);
-        setSelectedChapter("");
-        return;
-      }
-
-      setLoadingChapters(true);
-      setChapters([]);
-      setSelectedChapter("");
-      setGeneratedContent(null);
-
-      try {
-        const params = new URLSearchParams({
-          class_id: selectedClass,
-          subject_id: selectedSubject,
-          email: studentEmail
-        });
-        const data = await fetchJson(`${API_BASE_URL}/chapter-content-list?${params.toString()}`);
-        if (!cancelled) {
-          setChapters(Array.isArray(data.chapters) ? data.chapters : []);
-        }
-      } catch (loadError) {
-        if (!cancelled) {
-          setError(loadError.message || "Unable to load chapters.");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingChapters(false);
-        }
-      }
-    }
-
-    loadChapters();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedClass, selectedSubject, studentEmail]);
-
-  useEffect(() => {
     if (!student?.student_id || !selectedSubject) return;
 
     const controller = new AbortController();
@@ -213,7 +168,7 @@ export default function AiLearningPathPage() {
   function clearSubjectResults() {
     setPerformance(null);
     setLearningPath(null);
-    setGeneratedContent(null);
+    setOpenedPath(null);
     setStatus("");
     setError("");
   }
@@ -225,7 +180,7 @@ export default function AiLearningPathPage() {
 
     setGeneratingPath(true);
     setLearningPath(null);
-    setGeneratedContent(null);
+    setOpenedPath(null);
     setStatus("Generating AI learning path...");
     setError("");
 
@@ -248,34 +203,41 @@ export default function AiLearningPathPage() {
     }
   }
 
-  async function generateStudyContent() {
-    if (!student || !selectedSubject || !selectedChapter || !classification || !learningPath) {
-      setError("Please select a subject and chapter before generating content.");
-      return;
-    }
+  async function savePath() {
+    if (!selectedSubject || !classification || !learningPath) return;
 
-    setGeneratingContent(true);
-    setStatus("Generating AI study content...");
+    setSavingPath(true);
     setError("");
-
     try {
-      const data = await fetchJson(`${API_BASE_URL}/ai/generate-study-content`, {
-        method: "POST",
+      await fetchJson(`${API_BASE_URL}/saved-learning-paths`, {
+        method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          student_id: student.student_id,
           subject_id: Number(selectedSubject),
-          chapter_content_id: Number(selectedChapter)
-        })
+          classification,
+          learning_path: learningPath,
+        }),
       });
-      setGeneratedContent(data);
-      setPerformance(data.performance);
-      if (data.classification !== classification) setLearningPath(null);
-      setStatus("AI study content generated for the selected chapter.");
-    } catch (generateError) {
-      setError(generateError.message || "Unable to generate study content.");
+      setLearningPath(null);
+      setSavedPaths(null);
+      setStatus("Learning path saved.");
+      if (showSaved) await loadSavedPaths();
+    } catch (failure) {
+      setError(failure.message || "Unable to save this learning path.");
     } finally {
-      setGeneratingContent(false);
+      setSavingPath(false);
+    }
+  }
+
+  async function loadSavedPaths() {
+    setLoadingSavedPaths(true);
+    try {
+      const data = await fetchJson(`${API_BASE_URL}/saved-learning-paths`);
+      setSavedPaths(data.items || []);
+    } catch (failure) {
+      setError(failure.message || "Unable to load saved learning paths.");
+    } finally {
+      setLoadingSavedPaths(false);
     }
   }
 
@@ -318,28 +280,14 @@ export default function AiLearningPathPage() {
                 <AppSelect
                   value={selectedSubject}
                   options={subjects.map((subject) => ({ value: subject.subject_id, label: subject.subject_name }))}
-                  disabled={!selectedClass || loadingSubjects || generatingPath || generatingContent}
+                  disabled={!selectedClass || loadingSubjects || generatingPath || savingPath}
                   onChange={(value) => {
                     clearSubjectResults();
-                    setSelectedChapter("");
-                    setChapters([]);
                     setLoadingPerformance(Boolean(value));
                     setSelectedSubject(value);
                   }}
                   placeholder={loadingSubjects ? "Loading Subjects" : "Select Subject"}
                   ariaLabel="Select subject"
-                  searchable
-                />
-              </label>
-              <label>
-                <span>Chapter</span>
-                <AppSelect
-                  value={selectedChapter}
-                  options={chapters.map((chapter) => ({ value: chapter.chapter_content_id, label: chapter.content_title }))}
-                  disabled={!selectedSubject || loadingChapters || generatingContent}
-                  onChange={(value) => { setSelectedChapter(value); setGeneratedContent(null); }}
-                  placeholder={loadingChapters ? "Loading Chapters" : "Select Chapter"}
-                  ariaLabel="Select chapter"
                   searchable
                 />
               </label>
@@ -349,83 +297,61 @@ export default function AiLearningPathPage() {
               <button className="soft-button" type="button" onClick={() => {
                 clearSubjectResults();
                 setPerformanceRevision((revision) => revision + 1);
-              }} disabled={loadingPage || !selectedSubject || loadingPerformance || generatingPath || generatingContent}>Refresh Performance</button>
-              <button className="primary-button" type="button" onClick={generateLearningPath} disabled={!classification || generatingPath || generatingContent}>
+              }} disabled={loadingPage || !selectedSubject || loadingPerformance || generatingPath || savingPath}>Refresh Performance</button>
+              <button className="primary-button" type="button" onClick={generateLearningPath} disabled={!classification || generatingPath || savingPath}>
                 {generatingPath ? "Generating..." : "Generate Path"}
-              </button>
-              <button className="primary-button" type="button" onClick={generateStudyContent} disabled={!classification || !learningPath || !selectedChapter || generatingContent || generatingPath}>
-                {generatingContent ? "Generating..." : "Generate Content"}
               </button>
             </div>
 
+            <button className="soft-button" type="button" aria-expanded={showSaved} onClick={() => {
+              setShowSaved(!showSaved);
+              if (!showSaved && !savedPaths && !loadingSavedPaths) loadSavedPaths();
+            }}>My Learning Paths</button>
+            {showSaved && (
+              loadingSavedPaths ? <p>Loading saved learning paths...</p> :
+              savedPaths?.length ? <ul>
+                {savedPaths.map((item) => (
+                  <li key={item.id}>
+                    <button className="soft-button" type="button" disabled={savingPath || generatingPath} onClick={() => {
+                      setLearningPath(null);
+                      setOpenedPath(item.generated_path);
+                    }}>{item.generated_path.saved_subject || item.chapter_title}</button>
+                  </li>
+                ))}
+              </ul> : savedPaths && <p>No saved learning paths yet.</p>
+            )}
             {status && <div className="learning-status success" role="status">{status}</div>}
             {error && <div className="learning-status error" role="alert">{error}</div>}
           </article>
 
-          {learningPath && (
+          {visiblePath && (
             <article className="module-card generated-path-card">
               <div className="card-title-row">
                 <div>
-                  <h2>{learningPath.track_title}</h2>
-                  <p>{learningPath.summary}</p>
+                  <h2>{visiblePath.track_title}</h2>
+                  <p>{visiblePath.summary}</p>
                 </div>
-                <span className="status-pill in-progress">{learningPath.provider}</span>
+                <span className="status-pill in-progress">{visiblePath.provider}</span>
               </div>
               <div className="learning-focus-box">
                 <strong>Focus Area</strong>
-                <p>{learningPath.focus_area}</p>
+                <p>{visiblePath.focus_area}</p>
               </div>
               <ol className="learning-step-list">
-                {(learningPath.steps || []).map((step) => <li key={step}>{step}</li>)}
+                {(visiblePath.steps || []).map((step) => <li key={step}>{step}</li>)}
               </ol>
               <div className="recommended-materials">
                 <h3>Recommended Material</h3>
-                {(learningPath.recommended_materials || []).map((material) => <span key={material}>{material}</span>)}
+                {(visiblePath.recommended_materials || []).map((material) => <span key={material}>{material}</span>)}
               </div>
+              {learningPath && (
+                <button className="soft-button" type="button" disabled={savingPath || !classification} onClick={savePath}>
+                  {savingPath ? "Saving..." : "Save Path"}
+                </button>
+              )}
             </article>
           )}
 
-          {generatedContent && (
-            <article className="module-card generated-content-preview-card">
-              <div className="card-title-row">
-                <div>
-                  <h2>{generatedContent.chapter_title}</h2>
-                  <p>AI generated study content for {generatedContent.classification}.</p>
-                </div>
-                <span className="status-pill not-started">Generated Content</span>
-              </div>
-
-              <div className="content-preview-layout">
-                <section className="content-preview-main">
-                  <div className="preview-section-head">
-                    <span className="preview-icon notes" aria-hidden="true" />
-                    <div>
-                      <h3>Simple Notes</h3>
-                      <p>{(generatedContent.generated_content?.simple_notes || []).join(" ")}</p>
-                    </div>
-                  </div>
-                  <div className="learning-focus-box">
-                    <strong>Recap</strong>
-                    <p>{generatedContent.generated_content?.recap || "-"}</p>
-                  </div>
-                  <ol className="learning-step-list">
-                    {(generatedContent.generated_content?.practice_questions || []).map((question) => <li key={question}>{question}</li>)}
-                  </ol>
-                </section>
-
-                <aside className="content-preview-side">
-                  <section>
-                    <h3>Key Terms</h3>
-                    <div className="preview-check-list">
-                      {(generatedContent.generated_content?.key_terms || []).map((item) => (
-                        <span key={`${item.term}-${item.meaning}`}>{item.term}: {item.meaning}</span>
-                      ))}
-                    </div>
-                  </section>
-                </aside>
-              </div>
-            </article>
-          )}
         </div>
       </section>
     </DashboardShell>

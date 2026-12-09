@@ -8,7 +8,7 @@ import jwt
 from pydantic import BaseModel, Field
 
 COOKIE_NAME = "sgs_student_access"
-TOKEN_SECONDS = 1800
+TOKEN_SECONDS = 30 * 24 * 60 * 60
 ISSUER = "sgs-student"
 AUDIENCE = "sgs-student-dashboard"
 

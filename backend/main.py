@@ -1,3 +1,4 @@
+from uuid import uuid4
 from contextvars import ContextVar
 from hmac import compare_digest
 import os
@@ -176,6 +177,12 @@ class LearningProfileInput(BaseModel):
     quiz_score: int = Field(..., ge=0, le=100)
     retry_count: int = Field(..., ge=0, le=50)
     comprehension_score: int = Field(..., ge=0, le=100)
+
+
+class SavedLearningPathInput(BaseModel):
+    subject_id: int = Field(ge=1)
+    classification: str = Field(pattern=r"^(Fast Reader|Average Reader|Slow Reader)$")
+    learning_path: dict
 
 
 class PerformanceLearningPathInput(BaseModel):
@@ -851,6 +858,8 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
     if len(file_bytes) != payload.file_size:
         raise HTTPException(status_code=400, detail="Uploaded file size does not match file metadata.")
 
+    uploaded_key = None
+    commit_started = False
     try:
         student = await fetch_current_student_record(payload.student_email)
         async with get_connection() as connection:
@@ -871,6 +880,10 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                     raise HTTPException(status_code=404, detail="Assignment not found.")
 
                 await cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));",
+                    (f"assignment-submission:{payload.assignment_id}:{student['student_id']}",),
+                )
+                await cursor.execute(
                     """
                     SELECT assignment_result_id
                     FROM sgs_assignment_results
@@ -883,6 +896,27 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                 )
                 existing_result = await cursor.fetchone()
 
+                bucket = (os.getenv("AWS_S3_BUCKET_NAME") or "").strip()
+                if not bucket:
+                    raise HTTPException(status_code=500, detail="Assignment storage bucket is not configured.")
+
+                content_type = payload.file_type or "application/octet-stream"
+                object_key = f"submissions/{payload.assignment_id}/{student['student_id']}/{uuid4().hex}"
+                s3 = get_s3_client()
+                try:
+                    await run_in_threadpool(
+                        s3.put_object,
+                        Bucket=bucket,
+                        Key=object_key,
+                        Body=file_bytes,
+                        ContentType=content_type,
+                    )
+                except (BotoCoreError, ClientError) as error:
+                    logger.exception("Unable to upload assignment submission to S3")
+                    raise HTTPException(status_code=502, detail="Unable to store assignment file.") from error
+                uploaded_key = object_key
+                storage_url = f"s3://{bucket}/{object_key}"
+
                 if existing_result:
                     await cursor.execute(
                         """
@@ -892,7 +926,8 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                             submitted_file_name = %s,
                             submitted_file_type = %s,
                             submitted_file_size = %s,
-                            submitted_file_content = %s,
+                            submitted_file_s3_url = %s,
+                            submitted_file_content = NULL,
                             modified_datetime = CURRENT_TIMESTAMP,
                             modified_user_id = %s
                         WHERE assignment_result_id = %s
@@ -900,9 +935,9 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                         """,
                         (
                             payload.file_name,
-                            payload.file_type or "application/octet-stream",
+                            content_type,
                             payload.file_size,
-                            file_bytes,
+                            storage_url,
                             str(student["student_id"]),
                             existing_result["assignment_result_id"],
                         ),
@@ -922,7 +957,7 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                             submitted_file_name,
                             submitted_file_type,
                             submitted_file_size,
-                            submitted_file_content,
+                            submitted_file_s3_url,
                             created_user_id
                         )
                         VALUES (%s, %s, %s, %s, %s, 'Submitted', %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s)
@@ -936,14 +971,15 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                             assignment.get("assignment_title"),
                             assignment.get("due_date"),
                             payload.file_name,
-                            payload.file_type or "application/octet-stream",
+                            content_type,
                             payload.file_size,
-                            file_bytes,
+                            storage_url,
                             str(student["student_id"]),
                         ),
                     )
 
                 saved_submission = await cursor.fetchone()
+            commit_started = True
             await connection.commit()
     except HTTPException:
         raise
@@ -954,6 +990,14 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
         ) from error
     except psycopg.Error as error:
         raise HTTPException(status_code=500, detail="Unable to save assignment submission.") from error
+
+    finally:
+        # Once commit has been attempted, the result may be durable even if the connection fails.
+        if uploaded_key is not None and not commit_started:
+            try:
+                await run_in_threadpool(s3.delete_object, Bucket=bucket, Key=uploaded_key)
+            except (BotoCoreError, ClientError):
+                logger.exception("Unable to clean up an uncommitted assignment upload")
 
     return {
         "submitted": True,
@@ -2397,6 +2441,40 @@ async def get_student_performance_summary(
         return await calculate_performance_summary(student_id)
     subject = await learning_path_subject(student, subject_id)
     return await calculate_performance_summary(student_id, subject)
+
+
+@app.put("/saved-learning-paths")
+async def save_learning_path(payload: SavedLearningPathInput, request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    subject = await learning_path_subject(student, payload.subject_id)
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            path = dict(payload.learning_path)
+            path["saved_subject"] = subject["subject_name"]
+            await cursor.execute(
+                """INSERT INTO sgs_student_learning_profiles
+                       (student_id, subject_id, reader_classification, generated_path)
+                   VALUES (%s, %s, %s, %s)""",
+                (student["student_id"], subject["subject_id"],
+                 payload.classification, Jsonb(path)),
+            )
+        await connection.commit()
+    return {"saved": True}
+
+
+@app.get("/saved-learning-paths")
+async def list_learning_paths(request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """SELECT id, chapter_title, reader_classification, generated_path, updated_at
+                   FROM sgs_student_learning_profiles WHERE student_id = %s
+                     AND generated_path ? 'saved_subject'
+                   ORDER BY updated_at DESC, id DESC""",
+                (student["student_id"],),
+            )
+            return {"items": await cursor.fetchall()}
 
 
 @app.post("/learning-path/generate-overall")
