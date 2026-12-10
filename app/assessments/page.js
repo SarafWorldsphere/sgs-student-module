@@ -12,44 +12,6 @@ import StudentAnalysisView from "./student-analysis-view";
 const API_BASE_URL = getApiBaseUrl();
 const MOCK_TEST_DURATION_SECONDS = 15 * 60;
 
-function TeacherRemarkView() {
-  const emptyCards = [
-    ["Performance Overview", "donut"],
-    ["At-Risk Students", "bars"],
-    ["Top Subjects", "rows"],
-    ["Engagement Heatmap", "heatmap"],
-    ["Learning Progress", "progress"],
-    ["Growth Trend", "line"]
-  ];
-
-  return (
-    <section className="assessment-dashboard teacher-remark-dashboard" aria-label="Teacher remark dashboard">
-      <div className="assessment-dashboard-head">
-        <div>
-          <h2>Teacher Remark</h2>
-          <p>Performance graphs will update after your teacher reviews an assessment.</p>
-        </div>
-      </div>
-      <div className="analysis-grid">
-        {emptyCards.map(([title, type]) => (
-          <article className="analysis-card empty-graph-card" key={title}>
-            <h3>{title}</h3>
-            <div className={`empty-graph empty-graph-${type}`} aria-label={`${title}: no data available`}>
-              {type === "donut" && <div className="empty-donut" />}
-              {type === "bars" && <div className="empty-bars">{[1, 2, 3, 4, 5, 6].map((item) => <i key={item} />)}</div>}
-              {type === "rows" && <div className="empty-rows">{[1, 2, 3, 4].map((item) => <i key={item} />)}</div>}
-              {type === "heatmap" && <div className="empty-heatmap">{Array.from({ length: 24 }, (_, index) => <i key={index} />)}</div>}
-              {type === "progress" && <div className="empty-progress">{[1, 2, 3, 4].map((item) => <i key={item} />)}</div>}
-              {type === "line" && <div className="empty-line-chart"><i /></div>}
-            </div>
-            <span className="empty-graph-label">No data available</span>
-          </article>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 async function fetchWithTimeout(url, options = {}, timeoutMs = 60000) {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -738,7 +700,7 @@ export default function AssessmentsPage() {
   useEffect(() => {
     function applyRequestedView() {
       const requestedView = new URLSearchParams(window.location.search).get("view");
-      if (["mock-test", "competitive-exams", "student-analysis", "teacher-remark"].includes(requestedView)) {
+      if (["mock-test", "competitive-exams", "student-analysis"].includes(requestedView)) {
         setActiveOption(requestedView);
       }
     }
@@ -756,7 +718,6 @@ export default function AssessmentsPage() {
           {activeOption === "mock-test" && <MockTestView />}
           {activeOption === "competitive-exams" && <CompetitiveExamView />}
           {activeOption === "student-analysis" && <StudentAnalysisView />}
-          {activeOption === "teacher-remark" && <TeacherRemarkView />}
         </div>
       </section>
     </DashboardShell>
