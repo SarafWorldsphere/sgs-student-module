@@ -92,8 +92,12 @@ class ChapterPdfSelectionTests(unittest.IsolatedAsyncioTestCase):
             class_id=18, subject_id=26, email='student@example.com', study_material_only=True
         )
         self.assertEqual([row['chapter_id'] for row in chapters['chapters']], [40, 41])
-        result = await main.get_study_materials(chapter_id=40, email='student@example.com')
+        result = await main.get_study_materials(chapter_id=40, subject_id=None, email='student@example.com')
         self.assertEqual([row['file_id'] for row in result['materials']], [25])
+        by_subject = await main.get_study_materials(chapter_id=None, subject_id=26, email='student@example.com')
+        self.assertEqual({row['file_id'] for row in by_subject['materials']}, {25, 27})
+        other_class = await main.get_study_materials(chapter_id=None, subject_id=27, email='student@example.com')
+        self.assertEqual(other_class['materials'], [])
 
     async def test_pdf_without_filename_uses_url_extension_and_newest_pdf(self):
         await self.db.execute("INSERT INTO sgs_file_storage_metadata VALUES (28,40,'CHAPTER_STUDY_MATERIAL',NULL,'s3://bucket/latest.PDF','2026-11-09','Active',false)")

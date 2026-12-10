@@ -287,7 +287,7 @@ function DashboardShellFrame({ children }) {
             <Avatar />
             <div className="student-info">
               <h1>Hey {studentName}! 👋</h1>
-              <p>Ready to crush today's goals?</p>
+              <p>Ready to crush today's goals? &mdash; powered by SWAIS AI.</p>
               <div className="chips">
                 <span>Roll No.: {rollNo}</span>
                 <span>Admission No.: {admissionNo}</span>

@@ -27,6 +27,10 @@ TRACKS = {
             "Attempt higher-order questions before reviewing notes.",
             "Create a one-page revision map for the chapter.",
             "Take a timed quiz and move to enrichment practice.",
+            "Explain two key ideas from memory using your own examples.",
+            "Compare your reasoning with the worked solutions and log any gaps.",
+            "Redo one missed problem without looking at the answer.",
+            "Check retention the next day with a short closed-book recap.",
         ],
     },
     "Average Reader": {
@@ -37,6 +41,10 @@ TRACKS = {
             "Write three key points after each section.",
             "Review solved examples or teacher notes.",
             "Attempt the quiz, revise weak areas, then retry missed questions.",
+            "Explain one key concept in your own words without looking at the notes.",
+            "Try a similar example independently and check every step.",
+            "Make a short list of mistakes with one corrected example for each.",
+            "Revisit the weakest section the next day and try a fresh question.",
         ],
     },
     "Slow Reader": {
@@ -47,6 +55,10 @@ TRACKS = {
             "Underline keywords and write their meanings.",
             "Use short recap notes before each quiz attempt.",
             "Practice easier questions first, then retry with teacher/AI hints.",
+            "Look at one worked example and explain each step out loud.",
+            "Complete one similar question using your notes.",
+            "Close the notes and recall two facts you can now explain.",
+            "Review one difficult idea the next day before moving on.",
         ],
     },
 }
@@ -101,16 +113,35 @@ def classify_performance(
     return classification
 
 
+def _complete_study_steps(raw_steps, fallback: list[str]) -> list[str]:
+    steps = _list_or_default(raw_steps, [])
+    distinct_steps = {}
+    for step in steps:
+        distinct_steps.setdefault(step.casefold(), step)
+    if len(distinct_steps) >= 7:
+        return list(distinct_steps.values())[:8]
+    for step in fallback:
+        distinct_steps.setdefault(step.casefold(), step)
+        if len(distinct_steps) == 8:
+            break
+    return list(distinct_steps.values())
+
+
 def _path_prompt_rules(metrics):
+    step_rules = (
+        "Write 7 to 8 distinct, ordered and actionable study steps for the supplied topic and track. "
+        "Give each step a specific task or checkpoint. Include recall, practice, correcting mistakes, "
+        "and a follow-up review. Do not repeat marks as steps. "
+    )
     if "overall_score" in metrics:
         return (
             "Keep the supplied classification fixed. It selects a learning-material track from academic marks, "
             "not measured reading speed. Use only the supplied assessment percentages and overall score. "
             "Null means not graded or unavailable, never zero or a missing submission. Do not infer retry counts, "
             "reading speed, attendance, time management or ability from these marks. State only supported evidence. "
-            "Return concise JSON only: summary, focus_area, steps, recommended_materials."
+            + step_rules + "Return concise JSON only: summary, focus_area, steps, recommended_materials."
         )
-    return "Return concise JSON only: summary, focus_area, steps, recommended_materials."
+    return step_rules + "Return concise JSON only: summary, focus_area, steps, recommended_materials."
 
 
 class MockLearningPathLLM:
@@ -172,7 +203,7 @@ class DeepSeekLearningPathLLM:
             "required_json_shape": {
                 "summary": "short learner-friendly summary",
                 "focus_area": "main improvement area",
-                "steps": ["4 to 6 concrete study steps"],
+                "steps": ["7 to 8 concrete study steps"],
                 "recommended_materials": ["3 recommended materials"],
             },
         }
@@ -219,7 +250,7 @@ class DeepSeekLearningPathLLM:
             "track_title": track["title"],
             "summary": ai_path.get("summary") or track["summary"],
             "focus_area": ai_path.get("focus_area") or _focus_area(metrics),
-            "steps": _list_or_default(ai_path.get("steps"), track["steps"]),
+            "steps": _complete_study_steps(ai_path.get("steps"), track["steps"]),
             "recommended_materials": _list_or_default(
                 ai_path.get("recommended_materials"),
                 [
@@ -311,7 +342,7 @@ class GeminiLearningPathLLM:
             "track_title": track["title"],
             "summary": ai_path.get("summary") or track["summary"],
             "focus_area": ai_path.get("focus_area") or _focus_area(metrics),
-            "steps": _list_or_default(ai_path.get("steps"), track["steps"]),
+            "steps": _complete_study_steps(ai_path.get("steps"), track["steps"]),
             "recommended_materials": _list_or_default(
                 ai_path.get("recommended_materials"),
                 [

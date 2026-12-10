@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { getApiBaseUrl } from "./api-base-url";
-import { getLoggedInUserEmail } from "./login-session";
 import { loadStudentNotifications } from "./student-notifications";
 
 import { formatDate as formatNoticeDate } from "./display-date.mjs";
@@ -22,12 +21,13 @@ function getPriorityLabelClass(priority) {
 export default function NotificationBell() {
   const menuRef = useRef(null);
   const [notifications, setNotifications] = useState([]);
-  const [count, setCount] = useState(0);
   const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [savingReadStatus, setSavingReadStatus] = useState(false);
   const [error, setError] = useState("");
+  const [readError, setReadError] = useState("");
   const [assignmentAlertError, setAssignmentAlertError] = useState("");
-  const storageKeyRef = useRef("");
-  const studentIdentityRef = useRef("");
+  const count = notifications.filter((item) => !item.is_read && item.is_countable !== false).length;
 
   useEffect(() => {
     let cancelled = false;
@@ -36,30 +36,20 @@ export default function NotificationBell() {
       setError("");
 
       try {
-        const email = await getLoggedInUserEmail();
-        if (!email) throw new Error("Logged-in student email is unavailable.");
-        studentIdentityRef.current = email;
-        storageKeyRef.current = `sgs-read-notifications:${email.toLowerCase()}`;
-        const storedIds = JSON.parse(window.localStorage.getItem(storageKeyRef.current) || "[]");
-        const readIds = new Set(Array.isArray(storedIds) ? storedIds : []);
-        const data = await loadStudentNotifications(email);
+        const data = await loadStudentNotifications();
 
         if (!cancelled) {
-          const nextNotifications = (Array.isArray(data.notifications) ? data.notifications : []).map((item) => ({
-            ...item,
-            unread: !item.is_read && !readIds.has(item.id)
-          }));
-          setNotifications(nextNotifications);
-          setCount(nextNotifications.filter((item) => item.unread).length);
+          setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
           setAssignmentAlertError(typeof data.assignment_alert_error === "string" ? data.assignment_alert_error : "");
         }
       } catch (loadError) {
         if (!cancelled) {
           setNotifications([]);
-          setCount(0);
           setAssignmentAlertError("");
           setError(loadError.message || "Unable to load notifications.");
         }
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     }
 
@@ -71,23 +61,33 @@ export default function NotificationBell() {
   }, []);
 
   function toggleNotifications() {
-    setOpen((current) => {
-      const nextOpen = !current;
-      if (nextOpen && storageKeyRef.current) {
-        const readIds = notifications.map((item) => item.id);
-        window.localStorage.setItem(storageKeyRef.current, JSON.stringify(readIds));
-        setNotifications((items) => items.map((item) => ({ ...item, unread: false })));
-        setCount(0);
-        if (studentIdentityRef.current && readIds.length > 0) {
-          fetch(`${API_BASE_URL}/notifications/read`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email: studentIdentityRef.current, notification_ids: readIds })
-          }).catch(() => {});
-        }
+    setOpen(!open);
+    if (!open) void markUnreadNotifications();
+  }
+
+  async function markUnreadNotifications() {
+    if (savingReadStatus) return;
+    const ids = new Set(notifications.filter((item) => !item.is_read).map((item) => item.id));
+    if (!ids.size) return;
+    setSavingReadStatus(true);
+    setReadError("");
+    try {
+      const response = await fetch(`${API_BASE_URL}/notifications/read`, {
+        method: "POST",
+        credentials: "include",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ notification_ids: [...ids] })
+      });
+      if (!response.ok) {
+        throw new Error("Unable to mark notifications as read.");
       }
-      return nextOpen;
-    });
+      setNotifications((items) => items.map((item) => ids.has(item.id) ? { ...item, is_read: true } : item));
+    } catch {
+      setReadError("Unable to mark notifications as read. Close and reopen Notifications to retry.");
+    } finally {
+      setSavingReadStatus(false);
+    }
   }
 
   useEffect(() => {
@@ -110,7 +110,7 @@ export default function NotificationBell() {
 
   return (
     <div className="notification-menu" ref={menuRef}>
-      <button className="bell-button" aria-label={`${count} unread notifications`} title="Notifications" type="button" onClick={toggleNotifications}>
+      <button className="bell-button" aria-label={`${count} unread notifications`} title="Notifications" type="button" disabled={loading} onClick={toggleNotifications}>
         <span className="bell-icon" aria-hidden="true" />
         {count > 0 && <span className="badge">{count}</span>}
       </button>
@@ -123,6 +123,7 @@ export default function NotificationBell() {
           </div>
 
           {error && <p className="notice-message">{error}</p>}
+          {readError && <p className="notice-message" role="alert">{readError}</p>}
           {!error && assignmentAlertError && <p className="notice-message">Assignment AI alert unavailable: {assignmentAlertError}</p>}
           {!error && notifications.length === 0 && <p className="notice-message">No notifications found.</p>}
 
@@ -137,7 +138,7 @@ export default function NotificationBell() {
                 : item.applicable_class || "All";
 
             return (
-              <article className={`notice-item ${item.unread ? "unread" : ""} ${isAssignment ? "assignment-alert" : ""}`} key={item.id}>
+              <article className={`notice-item ${!item.is_read ? "unread" : ""} ${isAssignment ? "assignment-alert" : ""}`} key={item.id}>
                 <div>
                   <strong>{item.title || (isAssignment ? "Assignment" : isResult ? "Result" : "Notice")}</strong>
                   <time>{formatNoticeDate(itemDate)}</time>

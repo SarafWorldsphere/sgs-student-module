@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request as IncomingRequest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from student_sso import COOKIE_NAME, TOKEN_SECONDS, StudentExchange, issue_token, read_token, signing_key as student_jwt_signing_key
+from student_sso import COOKIE_NAME, TOKEN_SECONDS, StudentExchange, issue_token, read_student_token, read_token, signing_key as student_jwt_signing_key
 from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -80,7 +80,10 @@ async def authenticate_student_api(request: IncomingRequest, call_next):
     try:
         if not token:
             raise HTTPException(401, "Student sign-in is required.")
-        context = student_session_id.set(read_token(token))
+        student_id, admission_no, selected_profile = read_student_token(token)
+        if admission_no is not None:
+            student_id = await resolve_student_admission(student_id, admission_no, selected_profile)
+        context = student_session_id.set(student_id)
     except HTTPException as error:
         return JSONResponse({"detail": error.detail}, status_code=error.status_code,
                             headers={"Cache-Control": "no-store"})
@@ -88,6 +91,22 @@ async def authenticate_student_api(request: IncomingRequest, call_next):
         return await call_next(request)
     finally:
         student_session_id.reset(context)
+
+
+async def resolve_student_admission(student_id: int, admission_no: str, selected_profile: bool) -> int:
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """SELECT student_id FROM sgs_student_master
+                   WHERE admission_no = %s AND student_id = %s
+                     AND COALESCE(record_status, 'Active') = 'Active'
+                     AND (NOT %s OR (is_active IS TRUE AND record_status = 'Active'))""",
+                (admission_no, student_id, selected_profile),
+            )
+            student = await cursor.fetchone()
+    if student is None:
+        raise HTTPException(401, "Selected Student profile is no longer available. Sign in again.")
+    return student["student_id"]
 
 
 def enforce_student_id(requested_id: int) -> None:
@@ -112,8 +131,11 @@ async def exchange_student_sso(payload: StudentExchange, request: IncomingReques
             identifier = identifier[2:]
         if len(identifier) != 10:
             raise HTTPException(400, "Invalid Student phone number.")
+    selected_profile = payload.admission_no is not None or payload.student_id is not None
+    if selected_profile and os.getenv("STUDENT_JWT_REQUIRED", "").lower() != "true":
+        raise HTTPException(503, "Student JWT enforcement is required for sibling selection.")
     query = r"""
-        SELECT student.student_id, student.full_name, student.section,
+        SELECT student.student_id, student.admission_no, student.full_name, student.section,
                COALESCE(NULLIF(BTRIM(class_master.class_name), ''), student.class_name) AS class_name
         FROM sgs_student_master student
         LEFT JOIN sgs_class_master class_master ON class_master.class_id = student.class_id
@@ -123,17 +145,29 @@ async def exchange_student_sso(payload: StudentExchange, request: IncomingReques
               IN (%s, '91' || %s)
               ELSE LOWER(BTRIM(student.student_email)) = LOWER(%s) END
           AND (%s::bigint IS NULL OR student.student_id = %s)
+          AND (%s::text IS NULL OR student.admission_no = %s)
+          AND (NOT %s OR (student.is_active IS TRUE AND student.record_status = 'Active'))
         ORDER BY student.full_name, student.student_id
     """
     async with get_connection() as connection:
         async with connection.cursor(row_factory=dict_row) as cursor:
             await cursor.execute(query, (payload.method, identifier, identifier, identifier,
-                                         payload.student_id, payload.student_id))
+                                         payload.student_id, payload.student_id,
+                                         payload.admission_no, payload.admission_no, selected_profile))
             students = await cursor.fetchall()
     if not students:
         raise HTTPException(403, "No active Student profile matches the verified account.")
-    result = {"students": students} if len(students) > 1 else {
-        "access_token": issue_token(students[0]["student_id"]), "expires_in": TOKEN_SECONDS,
+    if len(students) > 1 and os.getenv("STUDENT_JWT_REQUIRED", "").lower() != "true":
+        raise HTTPException(503, "Student JWT enforcement is required for sibling selection.")
+    if len(students) > 1:
+        return JSONResponse({"students": students}, headers={"Cache-Control": "no-store"})
+    student = students[0]
+    admission_no = student["admission_no"]
+    if selected_profile and not admission_no:
+        raise HTTPException(403, "The selected Student profile has no admission number.")
+    result = {
+        "access_token": issue_token(student["student_id"], admission_no or None, selected_profile=selected_profile),
+        "expires_in": TOKEN_SECONDS,
     }
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
@@ -256,7 +290,6 @@ class AssignmentSubmissionInput(BaseModel):
 
 
 class NotificationReadInput(BaseModel):
-    email: str = Field(..., min_length=3, max_length=150)
     notification_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
@@ -1137,9 +1170,12 @@ async def get_chapter_content_list(
 
 @app.get("/study-materials")
 async def get_study_materials(
-    chapter_id: int = Query(..., ge=1),
+    chapter_id: int | None = Query(None, ge=1),
+    subject_id: int | None = Query(None, ge=1),
     email: str = Query(..., min_length=3, max_length=150),
 ):
+    if (chapter_id is None) == (subject_id is None):
+        raise HTTPException(422, "Select a subject or a chapter.")
     student = await fetch_student_with_class(email)
     query = """
         SELECT
@@ -1154,8 +1190,9 @@ async def get_study_materials(
         INNER JOIN sgs_file_storage_metadata metadata
           ON metadata.entity_id = chapter.chapter_id
          AND UPPER(BTRIM(metadata.entity_type)) = %s
-        WHERE chapter.chapter_id = %s
-          AND subject.class_id = %s
+        WHERE subject.class_id = %s
+          AND (%s::bigint IS NULL OR chapter.chapter_id = %s)
+          AND (%s::bigint IS NULL OR chapter.subject_id = %s)
           AND LOWER(COALESCE(chapter.record_status, 'Active')) = 'active'
           AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
           AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
@@ -1168,7 +1205,7 @@ async def get_study_materials(
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     query,
-                    (STUDY_MATERIAL_ENTITY_TYPE, chapter_id, student["class_id"]),
+                    (STUDY_MATERIAL_ENTITY_TYPE, student["class_id"], chapter_id, chapter_id, subject_id, subject_id),
                 )
                 rows = await cursor.fetchall()
     except psycopg.errors.UndefinedTable as error:
@@ -1301,7 +1338,7 @@ async def get_notices(
 
 
 @app.get("/notifications")
-async def get_notifications(email: str = Query(..., min_length=3, max_length=150)):
+async def get_notifications(request: IncomingRequest):
     assignment_query = """
         SELECT
             a.assignment_id,
@@ -1375,7 +1412,7 @@ async def get_notifications(email: str = Query(..., min_length=3, max_length=150
     """
 
     try:
-        student = await fetch_current_student_record(email)
+        student = await fetch_current_student_record(await get_verified_student_identity(request))
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(assignment_query, (student["class_id"], date.today() + timedelta(days=7)))
@@ -1495,8 +1532,8 @@ async def get_notifications(email: str = Query(..., min_length=3, max_length=150
 
 
 @app.post("/notifications/read")
-async def mark_notifications_read(payload: NotificationReadInput):
-    student = await fetch_current_student_record(payload.email)
+async def mark_notifications_read(payload: NotificationReadInput, request: IncomingRequest):
+    student = await fetch_current_student_record(await get_verified_student_identity(request))
     parsed_notifications = []
     for notification_id in payload.notification_ids:
         notification_type, separator, source_id = notification_id.partition("-")
@@ -1525,6 +1562,7 @@ async def mark_notifications_read(payload: NotificationReadInput):
                     query,
                     [(student["student_id"], notification_type, source_id) for notification_type, source_id in parsed_notifications],
                 )
+            await connection.commit()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(status_code=500, detail="Student notification status table is missing. Run migration 004.") from error
     except psycopg.Error as error:

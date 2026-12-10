@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { getLoggedInUserEmail } from "./login-session";
 import { loadStudentNotifications } from "./student-notifications";
 
 import { formatDate } from "./display-date.mjs";
@@ -17,10 +16,7 @@ export default function LoginUpdatePopup({ enabled = true }) {
     async function loadNotifications() {
       setLoading(true);
       try {
-        const email = await getLoggedInUserEmail();
-        if (!email) throw new Error("Logged-in student identity is unavailable.");
-
-        const data = await loadStudentNotifications(email);
+        const data = await loadStudentNotifications();
 
         if (!cancelled) {
           setUpdates((Array.isArray(data.notifications) ? data.notifications : []).filter((item) => !item.is_read).map((item) => {
