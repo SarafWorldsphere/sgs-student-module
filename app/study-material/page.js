@@ -10,7 +10,7 @@ import StudyTabs from "../study-tabs";
 const API_BASE_URL = getApiBaseUrl();
 
 async function fetchJson(url) {
-  const response = await fetch(url);
+  const response = await fetch(url, { credentials: "include", cache: "no-store" });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load study material.");
@@ -19,10 +19,9 @@ async function fetchJson(url) {
 }
 
 export default function StudyMaterialPage() {
-  const [classes, setClasses] = useState([]);
   const [subjects, setSubjects] = useState([]);
   const [chapters, setChapters] = useState([]);
-  const [selectedClass, setSelectedClass] = useState("");
+  const [studentClassId, setStudentClassId] = useState("");
   const [selectedSubject, setSelectedSubject] = useState("");
   const [selectedChapter, setSelectedChapter] = useState("");
   const [studentEmail, setStudentEmail] = useState("");
@@ -37,25 +36,24 @@ export default function StudyMaterialPage() {
   useEffect(() => {
     let cancelled = false;
 
-    async function loadClasses() {
+    async function loadStudentClass() {
       try {
         const email = await getLoggedInUserEmail();
         if (!email) throw new Error("Logged-in student email is unavailable.");
-        const data = await fetchJson(`${API_BASE_URL}/classes?${new URLSearchParams({ email }).toString()}`);
-        const availableClasses = Array.isArray(data.classes) ? data.classes : [];
+        const data = await fetchJson(`${API_BASE_URL}/students/current`);
+        if (!data.student?.class_id) throw new Error("No class is assigned to this student.");
         if (!cancelled) {
           setStudentEmail(email);
-          setClasses(availableClasses);
-          setSelectedClass(String(availableClasses[0]?.class_id || ""));
+          setStudentClassId(String(data.student.class_id));
         }
       } catch (loadError) {
         if (!cancelled) {
-          setError(loadError.message || "Unable to load classes.");
+          setError(loadError.message || "Unable to load student class.");
         }
       }
     }
 
-    loadClasses();
+    loadStudentClass();
     return () => {
       cancelled = true;
     };
@@ -71,7 +69,7 @@ export default function StudyMaterialPage() {
     setPreviewMaterial(null);
     setHasLoaded(false);
 
-    if (!selectedClass || !studentEmail) {
+    if (!studentClassId || !studentEmail) {
       return () => {
         cancelled = true;
       };
@@ -81,7 +79,7 @@ export default function StudyMaterialPage() {
       setLoadingSubjects(true);
       setError("");
       try {
-        const params = new URLSearchParams({ class_id: selectedClass, email: studentEmail });
+        const params = new URLSearchParams({ class_id: studentClassId, email: studentEmail });
         const data = await fetchJson(`${API_BASE_URL}/subjects?${params.toString()}`);
         if (!cancelled) {
           setSubjects(Array.isArray(data.subjects) ? data.subjects : []);
@@ -101,7 +99,7 @@ export default function StudyMaterialPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedClass, studentEmail]);
+  }, [studentClassId, studentEmail]);
 
   useEffect(() => {
     let cancelled = false;
@@ -111,7 +109,7 @@ export default function StudyMaterialPage() {
     setPreviewMaterial(null);
     setHasLoaded(false);
 
-    if (!selectedClass || !selectedSubject || !studentEmail) {
+    if (!studentClassId || !selectedSubject || !studentEmail) {
       return () => {
         cancelled = true;
       };
@@ -122,7 +120,7 @@ export default function StudyMaterialPage() {
       setError("");
       try {
         const params = new URLSearchParams({
-          class_id: selectedClass,
+          class_id: studentClassId,
           subject_id: selectedSubject,
           study_material_only: "true",
           email: studentEmail
@@ -146,7 +144,7 @@ export default function StudyMaterialPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedClass, selectedSubject, studentEmail]);
+  }, [studentClassId, selectedSubject, studentEmail]);
 
   async function handleLoadMaterials(event) {
     event.preventDefault();
@@ -185,23 +183,11 @@ export default function StudyMaterialPage() {
             onSubmit={handleLoadMaterials}
           >
             <AppSelect
-              value={selectedClass}
-              options={classes.map((item) => ({
-                value: item.class_id,
-                label: `${item.class_name}${item.section_name ? ` - ${item.section_name}` : ""}`
-              }))}
-              ariaLabel="Select class"
-              onChange={setSelectedClass}
-              placeholder="Select Class..."
-              searchable
-              className="chapter-app-select"
-            />
-            <AppSelect
               value={selectedSubject}
               options={subjects.map((item) => ({ value: item.subject_id, label: item.subject_name }))}
               ariaLabel="Select subject"
               onChange={setSelectedSubject}
-              disabled={!selectedClass || loadingSubjects}
+              disabled={!studentClassId || loadingSubjects}
               placeholder={loadingSubjects ? "Loading Subjects..." : "Select Subject..."}
               searchable
               className="chapter-app-select"
@@ -212,7 +198,7 @@ export default function StudyMaterialPage() {
                 value: item.chapter_id,
                 label: item.content_title
               }))}
-              ariaLabel="Select chapter"
+              ariaLabel="Available Chapters"
               onChange={(value) => {
                 setSelectedChapter(value);
                 setMaterials([]);
@@ -220,7 +206,7 @@ export default function StudyMaterialPage() {
                 setHasLoaded(false);
               }}
               disabled={!selectedSubject || loadingChapters}
-              placeholder={loadingChapters ? "Loading Chapters..." : "Select Chapter..."}
+              placeholder={loadingChapters ? "Loading Chapters..." : "Available Chapters"}
               searchable
               className="chapter-app-select chapter-title-app-select"
             />
@@ -271,7 +257,7 @@ export default function StudyMaterialPage() {
                   ))}
                   {!hasLoaded && materials.length === 0 && (
                     <tr>
-                      <td colSpan="5">Select class, subject and chapter, then click Go.</td>
+                      <td colSpan="5">Select a subject and chapter, then click Go.</td>
                     </tr>
                   )}
                 </tbody>
