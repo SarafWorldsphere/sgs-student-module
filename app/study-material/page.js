@@ -163,7 +163,7 @@ export default function StudyMaterialPage() {
 
     try {
       const data = await fetchJson(
-        `${API_BASE_URL}/study-materials?${new URLSearchParams({ chapter_content_id: selectedChapter, email: studentEmail }).toString()}`
+        `${API_BASE_URL}/study-materials?${new URLSearchParams({ chapter_id: selectedChapter, email: studentEmail }).toString()}`
       );
       setMaterials(Array.isArray(data.materials) ? data.materials : []);
       setHasLoaded(true);
@@ -209,7 +209,7 @@ export default function StudyMaterialPage() {
             <AppSelect
               value={selectedChapter}
               options={chapters.map((item) => ({
-                value: item.chapter_content_id,
+                value: item.chapter_id,
                 label: item.content_title
               }))}
               ariaLabel="Select chapter"

@@ -166,7 +166,8 @@ export default function ChapterSelector({ showReader = false }) {
         const params = new URLSearchParams({
           class_id: studentClassId,
           subject_id: selectedSubject,
-          email: studentEmail
+          email: studentEmail,
+          textbooks: "true"
         });
         const response = await fetch(`${API_BASE_URL}/chapter-content-list?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
@@ -326,8 +327,9 @@ export default function ChapterSelector({ showReader = false }) {
 
     try {
       const params = new URLSearchParams({
-        chapter_content_id: selectedChapter,
-        email: studentEmail
+        chapter_id: selectedChapter,
+        email: studentEmail,
+        textbooks: "true"
       });
       const response = await fetch(`${API_BASE_URL}/chapter-content?${params.toString()}`);
       const data = await response.json().catch(() => ({}));
@@ -360,7 +362,7 @@ export default function ChapterSelector({ showReader = false }) {
         />
         <AppSelect
           value={selectedChapter}
-          options={chapters.map((chapter) => ({ value: chapter.chapter_content_id, label: chapter.content_title }))}
+          options={chapters.map((chapter) => ({ value: chapter.chapter_id, label: chapter.content_title }))}
           ariaLabel="Select chapter"
           onChange={(value) => {
             setSelectedChapter(value);

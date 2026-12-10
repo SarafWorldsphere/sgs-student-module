@@ -20,7 +20,6 @@ const languages = [
   "Bengali"
 ];
 
-const sampleText = "Democracy means that people choose their representatives through regular elections.";
 const speechLanguages = {
   English: "en-IN",
   Hindi: "hi-IN",
@@ -49,7 +48,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
 export default function AiTranslatorPage() {
   const [sourceLanguage, setSourceLanguage] = useState("Auto Detect");
   const [targetLanguage, setTargetLanguage] = useState("Hindi");
-  const [text, setText] = useState(sampleText);
+  const [text, setText] = useState("");
   const [translatedText, setTranslatedText] = useState("");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
