@@ -39,7 +39,6 @@ const studyTabs = [
       ["1) Mock Test", "/assessments?view=mock-test"],
       ["2) Competitive Exams", "/assessments?view=competitive-exams"],
       ["3) Student Analysis", "/assessments?view=student-analysis"],
-      ["4) Teacher Remark", "/assessments?view=teacher-remark"]
     ]
   }
 ];

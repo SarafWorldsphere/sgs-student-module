@@ -1,4 +1,5 @@
-from uuid import uuid4
+from typing import Literal
+from uuid import UUID, uuid4
 from contextvars import ContextVar
 from hmac import compare_digest
 import os
@@ -23,7 +24,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request as IncomingRequest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from student_sso import COOKIE_NAME, TOKEN_SECONDS, StudentExchange, issue_token, read_token, signing_key as student_jwt_signing_key
+from student_sso import COOKIE_NAME, TOKEN_SECONDS, StudentExchange, issue_token, read_student_token, read_token, signing_key as student_jwt_signing_key
 from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -79,7 +80,10 @@ async def authenticate_student_api(request: IncomingRequest, call_next):
     try:
         if not token:
             raise HTTPException(401, "Student sign-in is required.")
-        context = student_session_id.set(read_token(token))
+        student_id, admission_no, selected_profile = read_student_token(token)
+        if admission_no is not None:
+            student_id = await resolve_student_admission(student_id, admission_no, selected_profile)
+        context = student_session_id.set(student_id)
     except HTTPException as error:
         return JSONResponse({"detail": error.detail}, status_code=error.status_code,
                             headers={"Cache-Control": "no-store"})
@@ -87,6 +91,22 @@ async def authenticate_student_api(request: IncomingRequest, call_next):
         return await call_next(request)
     finally:
         student_session_id.reset(context)
+
+
+async def resolve_student_admission(student_id: int, admission_no: str, selected_profile: bool) -> int:
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """SELECT student_id FROM sgs_student_master
+                   WHERE admission_no = %s AND student_id = %s
+                     AND COALESCE(record_status, 'Active') = 'Active'
+                     AND (NOT %s OR (is_active IS TRUE AND record_status = 'Active'))""",
+                (admission_no, student_id, selected_profile),
+            )
+            student = await cursor.fetchone()
+    if student is None:
+        raise HTTPException(401, "Selected Student profile is no longer available. Sign in again.")
+    return student["student_id"]
 
 
 def enforce_student_id(requested_id: int) -> None:
@@ -111,8 +131,11 @@ async def exchange_student_sso(payload: StudentExchange, request: IncomingReques
             identifier = identifier[2:]
         if len(identifier) != 10:
             raise HTTPException(400, "Invalid Student phone number.")
+    selected_profile = payload.admission_no is not None or payload.student_id is not None
+    if selected_profile and os.getenv("STUDENT_JWT_REQUIRED", "").lower() != "true":
+        raise HTTPException(503, "Student JWT enforcement is required for sibling selection.")
     query = r"""
-        SELECT student.student_id, student.full_name, student.section,
+        SELECT student.student_id, student.admission_no, student.full_name, student.section,
                COALESCE(NULLIF(BTRIM(class_master.class_name), ''), student.class_name) AS class_name
         FROM sgs_student_master student
         LEFT JOIN sgs_class_master class_master ON class_master.class_id = student.class_id
@@ -122,17 +145,29 @@ async def exchange_student_sso(payload: StudentExchange, request: IncomingReques
               IN (%s, '91' || %s)
               ELSE LOWER(BTRIM(student.student_email)) = LOWER(%s) END
           AND (%s::bigint IS NULL OR student.student_id = %s)
+          AND (%s::text IS NULL OR student.admission_no = %s)
+          AND (NOT %s OR (student.is_active IS TRUE AND student.record_status = 'Active'))
         ORDER BY student.full_name, student.student_id
     """
     async with get_connection() as connection:
         async with connection.cursor(row_factory=dict_row) as cursor:
             await cursor.execute(query, (payload.method, identifier, identifier, identifier,
-                                         payload.student_id, payload.student_id))
+                                         payload.student_id, payload.student_id,
+                                         payload.admission_no, payload.admission_no, selected_profile))
             students = await cursor.fetchall()
     if not students:
         raise HTTPException(403, "No active Student profile matches the verified account.")
-    result = {"students": students} if len(students) > 1 else {
-        "access_token": issue_token(students[0]["student_id"]), "expires_in": TOKEN_SECONDS,
+    if len(students) > 1 and os.getenv("STUDENT_JWT_REQUIRED", "").lower() != "true":
+        raise HTTPException(503, "Student JWT enforcement is required for sibling selection.")
+    if len(students) > 1:
+        return JSONResponse({"students": students}, headers={"Cache-Control": "no-store"})
+    student = students[0]
+    admission_no = student["admission_no"]
+    if selected_profile and not admission_no:
+        raise HTTPException(403, "The selected Student profile has no admission number.")
+    result = {
+        "access_token": issue_token(student["student_id"], admission_no or None, selected_profile=selected_profile),
+        "expires_in": TOKEN_SECONDS,
     }
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
@@ -177,6 +212,16 @@ class LearningProfileInput(BaseModel):
     quiz_score: int = Field(..., ge=0, le=100)
     retry_count: int = Field(..., ge=0, le=50)
     comprehension_score: int = Field(..., ge=0, le=100)
+
+
+class SavedQuizSubmission(BaseModel):
+    attempt_id: UUID
+    answers: list[int] = Field(min_length=1, max_length=10)
+
+
+class SavedPracticeProgress(BaseModel):
+    answers: list[int | None] = Field(max_length=10)
+    remaining_seconds: int | None = Field(default=None, ge=1, le=900)
 
 
 class SavedLearningPathInput(BaseModel):
@@ -245,7 +290,6 @@ class AssignmentSubmissionInput(BaseModel):
 
 
 class NotificationReadInput(BaseModel):
-    email: str = Field(..., min_length=3, max_length=150)
     notification_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
@@ -1074,75 +1118,64 @@ async def get_subjects(
     return {"subjects": subjects}
 
 
+# This predicate is shared by the chapter picker, viewer and question generators.
+ACTIVE_CHAPTER_FILE = """
+    UPPER(BTRIM(metadata.entity_type)) = 'CHAPTER_STUDY_MATERIAL'
+    AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
+    AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
+"""
+ACTIVE_CHAPTER_PDF = ACTIVE_CHAPTER_FILE + """
+    AND LOWER(COALESCE(NULLIF(BTRIM(metadata.file_name), ''),
+        SPLIT_PART(SPLIT_PART(BTRIM(metadata.file_url), '?', 1), '#', 1))) LIKE '%%.pdf'
+"""
+
+
 @app.get("/chapter-content-list")
 async def get_chapter_content_list(
     class_id: int = Query(..., ge=1),
     subject_id: int = Query(..., ge=1),
     email: str = Query(..., min_length=3, max_length=150),
     study_material_only: bool = False,
+    textbooks: bool = False,
 ):
     student = await fetch_student_with_class(email)
     if class_id != student["class_id"]:
-        raise HTTPException(status_code=403, detail="This class is not assigned to the logged-in student.")
-    query = """
-        SELECT
-            chapter_content_id,
-            content_title
-        FROM (
-            SELECT DISTINCT ON (content.chapter_id)
-                content.chapter_content_id,
-                content.content_title,
-                chapter.chapter_no
-            FROM sgs_chapter_content content
-            LEFT JOIN sgs_chapter_master chapter
-              ON chapter.chapter_id = content.chapter_id
-            WHERE content.class_id = %s
-              AND content.subject_id = %s
-              AND content.chapter_content_id IS NOT NULL
-              AND NULLIF(BTRIM(content.content_title), '') IS NOT NULL
-              AND (
-                  (NOT %s AND NULLIF(BTRIM(content.full_text_content), '') IS NOT NULL)
-                  OR EXISTS (
-                      SELECT 1
-                      FROM sgs_file_storage_metadata metadata
-                      WHERE metadata.entity_id = content.chapter_id
-                        AND UPPER(BTRIM(metadata.entity_type)) = %s
-                        AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
-                        AND (NOT %s OR NOT metadata.is_textbook)
-                        AND (%s OR LOWER(COALESCE(NULLIF(BTRIM(metadata.file_name), ''),
-                            SPLIT_PART(SPLIT_PART(BTRIM(metadata.file_url), '?', 1), '#', 1))) LIKE '%%.pdf')
-                        AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
-                  )
-              )
-              AND COALESCE(content.is_active, true) = true
-              AND LOWER(COALESCE(content.record_status, 'Active')) = 'active'
-            ORDER BY content.chapter_id, content.chapter_content_id DESC
-        ) available_chapters
-        ORDER BY chapter_no NULLS LAST, chapter_content_id;
+        raise HTTPException(403, "This class is not assigned to the logged-in student.")
+    file_filter = ACTIVE_CHAPTER_FILE if study_material_only else ACTIVE_CHAPTER_PDF
+    query = f"""
+        SELECT c.chapter_id, c.chapter_name AS content_title
+        FROM sgs_chapter_master c
+        JOIN sgs_subject_master s ON s.subject_id = c.subject_id
+        WHERE s.class_id = %s AND c.subject_id = %s
+          AND LOWER(COALESCE(c.record_status, 'Active')) = 'active'
+          AND NULLIF(BTRIM(c.chapter_name), '') IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM sgs_file_storage_metadata metadata
+              WHERE metadata.entity_id = c.chapter_id AND {file_filter}
+                AND (NOT %s OR metadata.is_textbook)
+                AND (NOT %s OR NOT metadata.is_textbook)
+          )
+        ORDER BY c.chapter_no NULLS LAST, c.chapter_id;
     """
-
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query, (class_id, subject_id, study_material_only, STUDY_MATERIAL_ENTITY_TYPE,
-                                                   study_material_only, study_material_only))
+                await cursor.execute(query, (class_id, subject_id, textbooks, study_material_only))
                 chapters = await cursor.fetchall()
-    except psycopg.errors.UndefinedTable as error:
-        raise HTTPException(
-            status_code=500,
-            detail="Chapter content table is missing. Confirm sgs_chapter_content exists.",
-        ) from error
     except psycopg.Error as error:
-        raise HTTPException(status_code=500, detail="Unable to fetch chapters.") from error
-
+        logger.exception("Unable to fetch chapters")
+        raise HTTPException(500, "Unable to fetch chapters.") from error
     return {"chapters": chapters}
 
 
 @app.get("/study-materials")
 async def get_study_materials(
-    chapter_content_id: int = Query(..., ge=1),
+    chapter_id: int | None = Query(None, ge=1),
+    subject_id: int | None = Query(None, ge=1),
     email: str = Query(..., min_length=3, max_length=150),
 ):
+    if (chapter_id is None) == (subject_id is None):
+        raise HTTPException(422, "Select a subject or a chapter.")
     student = await fetch_student_with_class(email)
     query = """
         SELECT
@@ -1150,16 +1183,17 @@ async def get_study_materials(
             metadata.file_name,
             metadata.file_url,
             metadata.created_at,
-            content.chapter_id,
-            content.content_title
-        FROM sgs_chapter_content content
+            chapter.chapter_id,
+            chapter.chapter_name AS content_title
+        FROM sgs_chapter_master chapter
+        JOIN sgs_subject_master subject ON subject.subject_id = chapter.subject_id
         INNER JOIN sgs_file_storage_metadata metadata
-          ON metadata.entity_id = content.chapter_id
+          ON metadata.entity_id = chapter.chapter_id
          AND UPPER(BTRIM(metadata.entity_type)) = %s
-        WHERE content.chapter_content_id = %s
-          AND content.class_id = %s
-          AND COALESCE(content.is_active, true) = true
-          AND LOWER(COALESCE(content.record_status, 'Active')) = 'active'
+        WHERE subject.class_id = %s
+          AND (%s::bigint IS NULL OR chapter.chapter_id = %s)
+          AND (%s::bigint IS NULL OR chapter.subject_id = %s)
+          AND LOWER(COALESCE(chapter.record_status, 'Active')) = 'active'
           AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
           AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
           AND NOT metadata.is_textbook
@@ -1171,7 +1205,7 @@ async def get_study_materials(
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     query,
-                    (STUDY_MATERIAL_ENTITY_TYPE, chapter_content_id, student["class_id"]),
+                    (STUDY_MATERIAL_ENTITY_TYPE, student["class_id"], chapter_id, chapter_id, subject_id, subject_id),
                 )
                 rows = await cursor.fetchall()
     except psycopg.errors.UndefinedTable as error:
@@ -1223,34 +1257,19 @@ async def get_quiz_chapters(
     subject_id: int | None = Query(default=None, ge=1),
 ):
     student = await fetch_student_with_class(email)
-    query = """
-        SELECT DISTINCT ON (content.chapter_id)
-            content.chapter_id,
-            COALESCE(
-                NULLIF(BTRIM(content.content_title), ''),
-                NULLIF(BTRIM(chapter.chapter_name), ''),
-                'Chapter'
-            ) AS content_title
-        FROM sgs_chapter_content content
-        LEFT JOIN sgs_chapter_master chapter
-          ON chapter.chapter_id = content.chapter_id
-        WHERE content.chapter_id IS NOT NULL
-          AND content.class_id = %s
-          AND (%s::bigint IS NULL OR content.subject_id = %s)
-          AND (
-            NULLIF(BTRIM(content.full_text_content), '') IS NOT NULL
-            OR EXISTS (
-                SELECT 1
-                FROM sgs_file_storage_metadata metadata
-                WHERE metadata.entity_id = content.chapter_id
-                  AND UPPER(BTRIM(metadata.entity_type)) = 'CHAPTER_STUDY_MATERIAL'
-                  AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
-                  AND LOWER(metadata.file_name) LIKE '%%.pdf'
-            )
+    query = f"""
+        SELECT chapter.chapter_id, chapter.chapter_name AS content_title
+        FROM sgs_chapter_master chapter
+        JOIN sgs_subject_master subject ON subject.subject_id = chapter.subject_id
+        WHERE subject.class_id = %s
+          AND (%s::bigint IS NULL OR chapter.subject_id = %s)
+          AND NULLIF(BTRIM(chapter.chapter_name), '') IS NOT NULL
+          AND LOWER(COALESCE(chapter.record_status, 'Active')) = 'active'
+          AND EXISTS (
+              SELECT 1 FROM sgs_file_storage_metadata metadata
+              WHERE metadata.entity_id = chapter.chapter_id AND {ACTIVE_CHAPTER_PDF}
           )
-          AND COALESCE(content.is_active, true) = true
-          AND COALESCE(content.record_status, 'Active') = 'Active'
-        ORDER BY content.chapter_id, content.chapter_content_id DESC;
+        ORDER BY chapter.chapter_no NULLS LAST, chapter.chapter_id;
     """
 
     try:
@@ -1261,7 +1280,7 @@ async def get_quiz_chapters(
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
             status_code=500,
-            detail="Chapter tables are missing. Confirm chapter master and content tables exist.",
+            detail="Chapter tables are missing. Confirm chapter master and file metadata tables exist.",
         ) from error
     except psycopg.Error as error:
         raise HTTPException(status_code=500, detail="Unable to fetch quiz chapters.") from error
@@ -1319,7 +1338,7 @@ async def get_notices(
 
 
 @app.get("/notifications")
-async def get_notifications(email: str = Query(..., min_length=3, max_length=150)):
+async def get_notifications(request: IncomingRequest):
     assignment_query = """
         SELECT
             a.assignment_id,
@@ -1393,7 +1412,7 @@ async def get_notifications(email: str = Query(..., min_length=3, max_length=150
     """
 
     try:
-        student = await fetch_current_student_record(email)
+        student = await fetch_current_student_record(await get_verified_student_identity(request))
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(assignment_query, (student["class_id"], date.today() + timedelta(days=7)))
@@ -1513,8 +1532,8 @@ async def get_notifications(email: str = Query(..., min_length=3, max_length=150
 
 
 @app.post("/notifications/read")
-async def mark_notifications_read(payload: NotificationReadInput):
-    student = await fetch_current_student_record(payload.email)
+async def mark_notifications_read(payload: NotificationReadInput, request: IncomingRequest):
+    student = await fetch_current_student_record(await get_verified_student_identity(request))
     parsed_notifications = []
     for notification_id in payload.notification_ids:
         notification_type, separator, source_id = notification_id.partition("-")
@@ -1543,6 +1562,7 @@ async def mark_notifications_read(payload: NotificationReadInput):
                     query,
                     [(student["student_id"], notification_type, source_id) for notification_type, source_id in parsed_notifications],
                 )
+            await connection.commit()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(status_code=500, detail="Student notification status table is missing. Run migration 004.") from error
     except psycopg.Error as error:
@@ -1649,22 +1669,12 @@ def normalize_quiz_questions(raw_questions) -> list[dict]:
 
 async def fetch_chapter_for_quiz(chapter_id: int, class_id: int) -> dict:
     query = """
-        SELECT
-            content.chapter_id,
-            subject.subject_name,
-            COALESCE(NULLIF(BTRIM(content.content_title), ''), chapter.chapter_name, 'Chapter') AS chapter_title,
-            COALESCE(content.full_text_content, '') AS full_text_content
-        FROM sgs_chapter_content content
-        LEFT JOIN sgs_chapter_master chapter
-          ON chapter.chapter_id = content.chapter_id
-        LEFT JOIN sgs_subject_master subject
-          ON subject.subject_id = content.subject_id AND subject.class_id = content.class_id
-        WHERE content.chapter_id = %s
-          AND content.class_id = %s
-          AND COALESCE(content.is_active, true) = true
-          AND COALESCE(content.record_status, 'Active') = 'Active'
-        ORDER BY content.chapter_content_id
-        LIMIT 1;
+        SELECT chapter.chapter_id, chapter.subject_id, subject.subject_name,
+               COALESCE(NULLIF(BTRIM(chapter.chapter_name), ''), 'Chapter') AS chapter_title
+        FROM sgs_chapter_master chapter
+        JOIN sgs_subject_master subject ON subject.subject_id = chapter.subject_id
+        WHERE chapter.chapter_id = %s AND subject.class_id = %s
+          AND LOWER(COALESCE(chapter.record_status, 'Active')) = 'active';
     """
 
     try:
@@ -1675,34 +1685,33 @@ async def fetch_chapter_for_quiz(chapter_id: int, class_id: int) -> dict:
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
             status_code=500,
-            detail="Chapter content table is missing. Create sgs_chapter_content in PostgreSQL.",
+            detail="Chapter master or subject master table is missing.",
         ) from error
     except psycopg.Error as error:
-        raise HTTPException(status_code=500, detail="Unable to fetch chapter content.") from error
+        raise HTTPException(status_code=500, detail="Unable to fetch chapter.") from error
 
     if chapter is None:
-        raise HTTPException(status_code=404, detail="Chapter content not found.")
+        raise HTTPException(status_code=404, detail="Chapter not found.")
 
     return chapter
 
 
 async def fetch_quiz_study_material_parts(chapter_id: int) -> tuple[list[dict], list[str]]:
     """Load a bounded set of chapter PDFs for Gemini's native document input."""
-    query = """
-        SELECT file_name, file_url
-        FROM sgs_file_storage_metadata
-        WHERE entity_id = %s
-          AND UPPER(BTRIM(entity_type)) = %s
-          AND LOWER(COALESCE(record_status, 'Active')) = 'active'
-          AND LOWER(file_name) LIKE '%%.pdf'
-        ORDER BY created_at DESC NULLS LAST, file_id DESC
+    query = f"""
+        SELECT COALESCE(NULLIF(BTRIM(metadata.file_name), ''),
+                        regexp_replace(split_part(split_part(metadata.file_url, '?', 1), '#', 1), '^.*/', '')) AS file_name,
+               metadata.file_url
+        FROM sgs_file_storage_metadata metadata
+        WHERE metadata.entity_id = %s AND {ACTIVE_CHAPTER_PDF}
+        ORDER BY metadata.created_at DESC NULLS LAST, metadata.file_id DESC
         LIMIT 3;
     """
 
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query, (chapter_id, STUDY_MATERIAL_ENTITY_TYPE))
+                await cursor.execute(query, (chapter_id,))
                 rows = await cursor.fetchall()
     except psycopg.errors.UndefinedTable as error:
         raise HTTPException(
@@ -1747,27 +1756,180 @@ async def fetch_quiz_study_material_parts(chapter_id: int) -> tuple[list[dict], 
     return parts, source_files
 
 
+def practice_questions(questions):
+    return [{"question": item["question"], "options": item["options"]} for item in questions]
+
+
+async def create_practice_test(student, chapter, test_type, questions, duration):
+    async with get_connection() as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute(
+                """INSERT INTO sgs_student_saved_tests
+                   (student_id, chapter_id, subject_id, chapter_title, test_type, questions, duration_minutes)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING test_id""",
+                (student["student_id"], chapter["chapter_id"], chapter["subject_id"], chapter["chapter_title"],
+                 test_type, Jsonb(questions), duration),
+            )
+            test_id = (await cursor.fetchone())[0]
+        await connection.commit()
+    return test_id
+
+
+async def get_practice_test(student_id, test_id, test_type):
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """SELECT test_id, chapter_id, chapter_title, test_type, questions, duration_minutes, saved_at, saved_progress
+                   FROM sgs_student_saved_tests WHERE test_id = %s AND student_id = %s AND test_type = %s""",
+                (test_id, student_id, test_type),
+            )
+            test = await cursor.fetchone()
+    if test is None:
+        raise HTTPException(404, "Test not found.")
+    return test
+
+
+@app.get("/practice-attempt-history/{test_type}")
+async def list_practice_attempt_history(test_type: Literal["quiz", "mock"], request: IncomingRequest):
+    student = await fetch_current_student_record(await get_verified_student_identity(request))
+    if test_type == "quiz":
+        query = """
+            SELECT r.response_id AS attempt_id, r.chapter_id, c.chapter_name,
+                   COALESCE(s.subject_name, 'Unknown subject') AS subject_name,
+                   r.completed_at AS attempted_at, r.score, r.total_marks
+            FROM sgs_quiz_response r
+            LEFT JOIN sgs_chapter_master c ON c.chapter_id = r.chapter_id
+            LEFT JOIN sgs_subject_master s ON s.subject_id = COALESCE(r.subject_id, c.subject_id)
+            WHERE r.student_id = %s AND r.completed_flag
+              AND LOWER(COALESCE(r.record_status, 'Active')) = 'active'
+            ORDER BY r.completed_at DESC NULLS LAST, r.response_id DESC
+        """
+    else:
+        query = """
+            SELECT r.result_id AS attempt_id, a.chapter_id, c.chapter_name,
+                   COALESCE(NULLIF(BTRIM(a.subject), ''), s.subject_name, 'Unknown subject') AS subject_name,
+                   a.assessment_date AS attempted_at, r.marks_obtained AS score, a.max_marks AS total_marks
+            FROM sgs_assessment_results r
+            JOIN sgs_assessments a USING (assessment_id)
+            LEFT JOIN sgs_chapter_master c ON c.chapter_id = a.chapter_id
+            LEFT JOIN sgs_subject_master s ON s.subject_id = c.subject_id
+            WHERE r.student_id = %s AND a.mock_attempt_id IS NOT NULL
+              AND LOWER(COALESCE(r.record_status, 'Active')) = 'active'
+              AND LOWER(COALESCE(a.record_status, 'Active')) = 'active'
+            ORDER BY a.assessment_date DESC NULLS LAST, r.result_id DESC
+        """
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(query, (student["student_id"],))
+            return {"items": await cursor.fetchall()}
+
+
+@app.get("/saved-practice/{test_type}")
+async def list_saved_practice(test_type: Literal["quiz", "mock"], request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """WITH attempts AS (
+                      SELECT saved_test_id AS test_id, score, total_marks, completed_at AS date
+                      FROM sgs_quiz_response
+                      WHERE student_id = %s AND completed_flag AND record_status = 'Active'
+                        AND saved_test_id IS NOT NULL
+                      UNION ALL
+                      SELECT a.saved_test_id, r.marks_obtained, a.max_marks, a.assessment_date
+                      FROM sgs_assessments a JOIN sgs_assessment_results r USING (assessment_id)
+                      WHERE r.student_id = %s AND r.record_status = 'Active'
+                        AND a.record_status = 'Active' AND a.saved_test_id IS NOT NULL
+                   )
+                   SELECT t.test_id, t.chapter_title, s.subject_name, t.duration_minutes, t.saved_at,
+                          COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                              'score', a.score, 'total_marks', a.total_marks, 'date', a.date
+                          ) ORDER BY a.date DESC) FROM attempts a WHERE a.test_id = t.test_id),
+                          '[]'::jsonb) AS attempts
+                   FROM sgs_student_saved_tests t
+                   LEFT JOIN sgs_subject_master s ON s.subject_id = t.subject_id
+                   WHERE t.student_id = %s AND t.test_type = %s AND t.saved_at IS NOT NULL
+                   ORDER BY t.saved_at DESC, t.test_id DESC""",
+                (student["student_id"], student["student_id"], student["student_id"], test_type),
+            )
+            return {"items": await cursor.fetchall()}
+
+
+@app.put("/saved-practice/{test_type}/{test_id}")
+async def save_practice(
+    test_type: Literal["quiz", "mock"], test_id: int, request: IncomingRequest,
+    payload: SavedPracticeProgress | None = None,
+):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    if payload is not None:
+        test = await get_practice_test(student["student_id"], test_id, test_type)
+        questions = test["questions"]
+        if len(payload.answers) != len(questions) or any(
+            answer is not None and not 0 <= answer < len(question["options"])
+            for answer, question in zip(payload.answers, questions)
+        ):
+            raise HTTPException(422, "Invalid saved answers.")
+    progress = Jsonb(payload.model_dump()) if payload is not None else None
+    async with get_connection() as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute(
+                """UPDATE sgs_student_saved_tests SET saved_at = CURRENT_TIMESTAMP,
+                       saved_progress = COALESCE(%s, saved_progress)
+                   WHERE test_id = %s AND student_id = %s AND test_type = %s""",
+                (progress, test_id, student["student_id"], test_type),
+            )
+            if not cursor.rowcount:
+                raise HTTPException(404, "Test not found.")
+        await connection.commit()
+    return {"saved": True}
+
+
+@app.get("/saved-practice/{test_type}/{test_id}")
+async def open_practice(test_type: Literal["quiz", "mock"], test_id: int, request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    test = await get_practice_test(student["student_id"], test_id, test_type)
+    await fetch_chapter_for_quiz(test["chapter_id"], student["class_id"])
+    result = {
+        "test_id": test_id, "chapter_id": test["chapter_id"], "chapter_title": test["chapter_title"],
+        "duration_minutes": test["duration_minutes"], "quiz": practice_questions(test["questions"]),
+        "saved_progress": test["saved_progress"],
+    }
+    if test_type == "mock":
+        result["attempt_token"] = create_attempt(student["student_id"], test["chapter_id"], [], test_id=test_id)
+    return result
+
+
+@app.post("/saved-practice/quiz/{test_id}/submit")
+async def submit_practice_quiz(test_id: int, payload: SavedQuizSubmission, request: IncomingRequest):
+    identity = await get_verified_student_identity(request)
+    student = await fetch_student_with_class(identity)
+    test = await get_practice_test(student["student_id"], test_id, "quiz")
+    questions = test["questions"]
+    if len(payload.answers) != len(questions) or any(not 0 <= value < 4 for value in payload.answers):
+        raise HTTPException(422, "Select a valid answer for every question.")
+    await fetch_chapter_for_quiz(test["chapter_id"], student["class_id"])
+    score = sum(value == question["answer"] for value, question in zip(payload.answers, questions))
+    result = await persist_quiz_result(
+        QuizResultInput(student_email=identity, chapter_id=test["chapter_id"], score=score * 5,
+                        total_marks=len(questions) * 5, percentage=round(score * 100 / len(questions), 2)),
+        saved_test_id=test_id, attempt_id=payload.attempt_id,
+    )
+    return {**result, "quiz": questions}
+
+
 @app.post("/ai/generate-quiz")
-async def generate_ai_quiz(payload: QuizGenerationInput):
-    student = await fetch_student_with_class(payload.user_email)
+async def generate_ai_quiz(payload: QuizGenerationInput, request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
     chapter = await fetch_chapter_for_quiz(payload.chapter_id, student["class_id"])
     resource_parts, source_files = await fetch_quiz_study_material_parts(payload.chapter_id)
-    content = str(chapter["full_text_content"])[:18000]
-    if not resource_parts and not content.strip():
-        raise HTTPException(status_code=404, detail="No study material is available for this chapter.")
+    if not resource_parts:
+        raise HTTPException(status_code=404, detail="No readable chapter PDF is available.")
 
-    source_instruction = (
-        "Use the attached PDF study materials as the primary and authoritative source. "
-        "Do not create questions about facts that are not supported by those PDFs."
-        if resource_parts
-        else "Use only the chapter content supplied below."
-    )
     prompt = f"""
         You are an expert school teacher. Generate {payload.question_count} multiple-choice questions
         from the available study resources for this chapter.
 
-        Source rule:
-        {source_instruction}
+        Use only the attached chapter PDFs to write questions.
 
         Return only valid JSON in this exact shape:
         {{
@@ -1788,8 +1950,6 @@ async def generate_ai_quiz(payload: QuizGenerationInput):
         - Cover different concepts from the supplied resources and avoid duplicate questions.
         - Do not include markdown or extra text.
 
-        Chapter content:
-        {content}
     """
 
     try:
@@ -1806,36 +1966,33 @@ async def generate_ai_quiz(payload: QuizGenerationInput):
     except ValueError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
+    questions = questions[:payload.question_count]
+    if not questions:
+        raise HTTPException(502, "AI did not return valid quiz questions.")
+    test_id = await create_practice_test(student, chapter, "quiz", questions, 30)
     return {
         "chapter_id": chapter["chapter_id"],
         "chapter_title": chapter["chapter_title"],
         "resource_count": len(source_files),
         "source_files": source_files,
-        "quiz": questions[: payload.question_count],
+        "quiz": practice_questions(questions),
+        "test_id": test_id,
     }
 
 
 @app.post("/quiz-results")
 async def save_quiz_result(payload: QuizResultInput):
+    return await persist_quiz_result(payload)
+
+
+async def persist_quiz_result(payload: QuizResultInput, saved_test_id: int | None = None, attempt_id: UUID | None = None):
     try:
         student = await fetch_current_student_record(payload.student_email)
 
+        chapter = await fetch_chapter_for_quiz(payload.chapter_id, student["class_id"])
+
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(
-                    """
-                    SELECT subject_id
-                    FROM sgs_chapter_content
-                    WHERE chapter_id = %s
-                    ORDER BY chapter_content_id DESC
-                    LIMIT 1;
-                    """,
-                    (payload.chapter_id,),
-                )
-                chapter = await cursor.fetchone()
-                if chapter is None:
-                    raise HTTPException(status_code=404, detail="Chapter content not found.")
-
                 await cursor.execute(
                     """
                     SELECT COALESCE(MAX(attempt_count), 0) + 1 AS next_attempt
@@ -1863,9 +2020,12 @@ async def save_quiz_result(payload: QuizResultInput):
                         total_marks,
                         percentage,
                         attempt_count,
+                        saved_test_id,
+                        saved_practice_attempt_id,
                         completed_at
                     )
-                    VALUES (%s, %s, true, %s, 'Active', 1, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    VALUES (%s, %s, true, %s, 'Active', 1, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (student_id, saved_practice_attempt_id) DO NOTHING
                     RETURNING response_id, student_id, chapter_id, score, total_marks,
                               percentage, attempt_count, completed_flag, completed_at;
                     """,
@@ -1878,9 +2038,22 @@ async def save_quiz_result(payload: QuizResultInput):
                         payload.total_marks,
                         payload.percentage,
                         attempt_count,
+                        saved_test_id,
+                        attempt_id,
                     ),
                 )
                 saved_result = await cursor.fetchone()
+                if saved_result is None:
+                    await cursor.execute(
+                        """SELECT response_id, student_id, chapter_id, score, total_marks, percentage,
+                                  attempt_count, completed_flag, completed_at
+                           FROM sgs_quiz_response WHERE student_id = %s
+                             AND saved_practice_attempt_id = %s AND saved_test_id = %s""",
+                        (student["student_id"], attempt_id, saved_test_id),
+                    )
+                    saved_result = await cursor.fetchone()
+                    if saved_result is None:
+                        raise HTTPException(409, "This quiz attempt is already associated with another test.")
             await connection.commit()
     except HTTPException:
         raise
@@ -1910,19 +2083,11 @@ async def get_quiz_results(
             response.attempt_count,
             response.completed_at,
             COALESCE(
-                NULLIF(BTRIM(content.content_title), ''),
                 NULLIF(BTRIM(chapter.chapter_name), ''),
                 'Chapter'
             ) AS chapter_title,
             subject.subject_name
         FROM sgs_quiz_response response
-        LEFT JOIN LATERAL (
-            SELECT chapter_content.content_title
-            FROM sgs_chapter_content chapter_content
-            WHERE chapter_content.chapter_id = response.chapter_id
-            ORDER BY chapter_content.chapter_content_id DESC
-            LIMIT 1
-        ) content ON true
         LEFT JOIN sgs_chapter_master chapter ON chapter.chapter_id = response.chapter_id
         LEFT JOIN sgs_subject_master subject ON subject.subject_id = response.subject_id
         WHERE response.student_id = %s
@@ -1959,22 +2124,14 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
     if not chapter.get("subject_name"):
         raise HTTPException(status_code=409, detail="This chapter has no subject mapping.")
     resource_parts, source_files = await fetch_quiz_study_material_parts(payload.chapter_id)
-    content = str(chapter["full_text_content"])[:18000]
-    if not resource_parts and not content.strip():
-        raise HTTPException(status_code=404, detail="No study material is available for this chapter.")
+    if not resource_parts:
+        raise HTTPException(status_code=404, detail="No readable chapter PDF is available.")
 
-    source_instruction = (
-        "Use the attached PDF study materials as the primary and authoritative source. "
-        "Do not create questions about facts that are not supported by those PDFs."
-        if resource_parts
-        else "Use only the chapter content supplied below."
-    )
     prompt = f"""
         You are an expert school examiner. Generate exactly {question_count} multiple-choice
         mock-test questions for the selected chapter: {chapter["chapter_title"]}.
 
-        Source rule:
-        {source_instruction}
+        Use only the attached chapter PDFs to write questions.
 
         Return only valid JSON in this exact shape:
         {{
@@ -1999,8 +2156,6 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
         - Keep language clear and appropriate for a school student.
         - Do not include markdown or extra text.
 
-        Chapter content:
-        {content}
     """
 
     try:
@@ -2025,6 +2180,7 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
         )
 
     questions = questions[:question_count]
+    test_id = await create_practice_test(student, chapter, "mock", questions, 15)
     return {
         "chapter_id": chapter["chapter_id"],
         "chapter_title": chapter["chapter_title"],
@@ -2032,8 +2188,9 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
         "duration_minutes": 15,
         "resource_count": len(source_files),
         "source_files": source_files,
-        "attempt_token": create_attempt(student["student_id"], chapter["chapter_id"], [q["answer"] for q in questions]),
-        "quiz": questions,
+        "test_id": test_id,
+        "attempt_token": create_attempt(student["student_id"], chapter["chapter_id"], [], test_id=test_id),
+        "quiz": practice_questions(questions),
     }
 
 
@@ -2049,19 +2206,23 @@ async def save_mock_test_result(payload: MockTestResultInput, request: IncomingR
     if not subject:
         raise HTTPException(status_code=409, detail="This chapter has no subject mapping.")
 
-    score = sum(answer == expected for answer, expected in zip(payload.answers, attempt["answers"]))
+    test_id = attempt.get("test_id")
+    test = await get_practice_test(student["student_id"], test_id, "mock") if test_id else None
+    questions = test["questions"] if test else None
+    expected_answers = [question["answer"] for question in questions] if test else attempt["answers"]
+    score = sum(answer == expected for answer, expected in zip(payload.answers, expected_answers))
     percentage = score * 20
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     """INSERT INTO sgs_assessments
-                         (mock_attempt_id, title, chapter_id, assessment_date, max_marks,
+                         (mock_attempt_id, saved_test_id, title, chapter_id, assessment_date, max_marks,
                           class_name, section, class_id, subject, total_students, submitted)
-                       VALUES (%s, %s, %s, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date,
+                       VALUES (%s, %s, %s, %s, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date,
                                5, %s, %s, %s, %s, 1, 1)
                        ON CONFLICT (mock_attempt_id) DO NOTHING RETURNING assessment_id""",
-                    (attempt["attempt"], f"Mock Test - {subject}", chapter["chapter_id"],
+                    (attempt["attempt"], test_id, f"Mock Test - {subject}", chapter["chapter_id"],
                      student["class_name"], student["section"] or "", student["class_id"], subject),
                 )
                 assessment = await cursor.fetchone()
@@ -2085,7 +2246,7 @@ async def save_mock_test_result(payload: MockTestResultInput, request: IncomingR
             await connection.commit()
     except psycopg.Error as error:
         raise HTTPException(status_code=500, detail="Unable to save Mock Test result.") from error
-    return {"result": result}
+    return {"result": result, "quiz": questions}
 
 
 @app.post("/ai/translate-text")
@@ -2600,144 +2761,43 @@ async def generate_study_content(payload: StudyContentGenerationInput, request: 
 
 @app.get("/chapter-content")
 async def get_chapter_content(
-    chapter_content_id: int | None = Query(default=None, ge=1),
-    subject: str | None = Query(default=None, min_length=1),
-    lesson: str | None = Query(default=None, min_length=1),
+    chapter_id: int = Query(..., ge=1),
     email: str = Query(..., min_length=3, max_length=150),
+    textbooks: bool = False,
 ):
     student = await fetch_student_with_class(email)
-    if chapter_content_id is not None:
-        query = """
-            SELECT
-                content.chapter_content_id,
-                content.chapter_id,
-                content.class_id,
-                content.subject_id,
-                content.content_title,
-                content.full_text_content,
-                content.content_format,
-                material.file_url AS pdf_url,
-                material.file_name
-            FROM sgs_chapter_content content
-            LEFT JOIN LATERAL (
-                SELECT metadata.file_url, metadata.file_name
-                FROM sgs_file_storage_metadata metadata
-                WHERE metadata.entity_id = content.chapter_id
-                  AND UPPER(BTRIM(metadata.entity_type)) = %s
-                  AND NULLIF(BTRIM(metadata.file_url), '') IS NOT NULL
-                  AND LOWER(COALESCE(NULLIF(BTRIM(metadata.file_name), ''),
-                      SPLIT_PART(SPLIT_PART(BTRIM(metadata.file_url), '?', 1), '#', 1))) LIKE '%%.pdf'
-                  AND LOWER(COALESCE(metadata.record_status, 'Active')) = 'active'
-                ORDER BY metadata.created_at DESC NULLS LAST, metadata.file_id DESC
-                LIMIT 1
-            ) material ON true
-            WHERE content.chapter_content_id = %s
-              AND content.class_id = %s
-              AND (
-                  NULLIF(BTRIM(content.full_text_content), '') IS NOT NULL
-                  OR material.file_url IS NOT NULL
-              )
-              AND COALESCE(content.is_active, true) = true
-              AND LOWER(COALESCE(content.record_status, 'Active')) = 'active'
-            LIMIT 1;
-        """
-
-        try:
-            async with get_connection() as connection:
-                async with connection.cursor(row_factory=dict_row) as cursor:
-                    await cursor.execute(
-                        query,
-                        (STUDY_MATERIAL_ENTITY_TYPE, chapter_content_id, student["class_id"]),
-                    )
-                    row = await cursor.fetchone()
-        except psycopg.errors.UndefinedTable as error:
-            raise HTTPException(
-                status_code=500,
-                detail="Chapter content table is missing. Create sgs_chapter_content in PostgreSQL.",
-            ) from error
-        except psycopg.Error as error:
-            raise HTTPException(
-                status_code=500,
-                detail="Unable to fetch chapter content.",
-            ) from error
-
-        if row is None:
-            raise HTTPException(
-                status_code=404,
-                detail="No chapter content found for this selection.",
-            )
-
-        pdf_url = str(row.get("pdf_url") or "").strip()
-        if pdf_url:
-            try:
-                file_name = row.get("file_name") or f"{row.get('content_title') or 'chapter'}.pdf"
-                view_url, download_url = await run_in_threadpool(create_material_urls, pdf_url, file_name)
-            except (ValueError, BotoCoreError, ClientError) as error:
-                raise HTTPException(
-                    status_code=502,
-                    detail="Unable to prepare the chapter PDF for viewing.",
-                ) from error
-            row["view_url"] = view_url
-            row["download_url"] = download_url
-
-        return row
-
-    if subject is None or lesson is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Select a chapter before loading content.",
-        )
-
-    normalized_subject = subject.strip().casefold()
-    normalized_lesson = lesson.strip().casefold()
-
-    if normalized_subject != "social science":
-        raise HTTPException(
-            status_code=404,
-            detail="No chapter content found for this subject yet.",
-        )
-
-    if normalized_lesson not in {"lesson 1", "lesson 1 +"}:
-        raise HTTPException(
-            status_code=404,
-            detail="No chapter content found for this lesson yet.",
-        )
-
-    query = """
-        SELECT full_text_content
-        FROM sgs_chapter_content
-        WHERE full_text_content IS NOT NULL
-          AND BTRIM(full_text_content) <> ''
+    query = f"""
+        SELECT chapter.chapter_id, subject.class_id, chapter.subject_id,
+               chapter.chapter_name AS content_title, 'PDF' AS content_format,
+               metadata.file_url AS pdf_url, metadata.file_name
+        FROM sgs_chapter_master chapter
+        JOIN sgs_subject_master subject ON subject.subject_id = chapter.subject_id
+        JOIN sgs_file_storage_metadata metadata ON metadata.entity_id = chapter.chapter_id
+        WHERE chapter.chapter_id = %s AND subject.class_id = %s
+          AND LOWER(COALESCE(chapter.record_status, 'Active')) = 'active'
+          AND {ACTIVE_CHAPTER_PDF}
+          AND (NOT %s OR metadata.is_textbook)
+        ORDER BY metadata.created_at DESC NULLS LAST, metadata.file_id DESC
         LIMIT 1;
     """
-
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
-                await cursor.execute(query)
+                await cursor.execute(query, (chapter_id, student["class_id"], textbooks))
                 row = await cursor.fetchone()
-    except psycopg.errors.UndefinedTable as error:
-        raise HTTPException(
-            status_code=500,
-            detail="Chapter content table is missing. Create sgs_chapter_content in PostgreSQL.",
-        ) from error
     except psycopg.Error as error:
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to fetch chapter content.",
-        ) from error
-
+        logger.exception("Unable to fetch chapter PDF")
+        raise HTTPException(500, "Unable to fetch chapter PDF.") from error
     if row is None:
-        raise HTTPException(
-            status_code=404,
-            detail="No chapter content found for this selection.",
+        raise HTTPException(404, "No PDF found for this chapter.")
+    try:
+        file_name = row["file_name"] or f"{row['content_title'] or 'chapter'}.pdf"
+        row["view_url"], row["download_url"] = await run_in_threadpool(
+            create_material_urls, row["pdf_url"], file_name
         )
-
-    return {
-        "chapter_id": 1,
-        "content_title": "Lesson 1",
-        "full_text_content": row["full_text_content"],
-    }
+    except (ValueError, BotoCoreError, ClientError) as error:
+        raise HTTPException(502, "Unable to prepare the chapter PDF for viewing.") from error
+    return row
 
 
 @app.post("/learning-path/generate")

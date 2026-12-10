@@ -15,7 +15,7 @@ def signing_key() -> bytes:
     return secret.encode()
 
 
-def create_attempt(student_id: int, chapter_id: int, answers: list[int]) -> str:
+def create_attempt(student_id: int, chapter_id: int, answers: list[int], *, test_id: int | None = None) -> str:
     payload = {
         "attempt": str(uuid4()),
         "student": student_id,
@@ -23,6 +23,8 @@ def create_attempt(student_id: int, chapter_id: int, answers: list[int]) -> str:
         "answers": answers,
         "expires": int(time.time()) + 3600,
     }
+    if test_id is not None:
+        payload["test_id"] = test_id
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode())
     signature = hmac.digest(signing_key(), encoded, "sha256").hex()
     return encoded.decode() + "." + signature
