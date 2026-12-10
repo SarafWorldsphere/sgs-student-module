@@ -1,4 +1,5 @@
-from uuid import uuid4
+from typing import Literal
+from uuid import UUID, uuid4
 from contextvars import ContextVar
 from hmac import compare_digest
 import os
@@ -177,6 +178,16 @@ class LearningProfileInput(BaseModel):
     quiz_score: int = Field(..., ge=0, le=100)
     retry_count: int = Field(..., ge=0, le=50)
     comprehension_score: int = Field(..., ge=0, le=100)
+
+
+class SavedQuizSubmission(BaseModel):
+    attempt_id: UUID
+    answers: list[int] = Field(min_length=1, max_length=10)
+
+
+class SavedPracticeProgress(BaseModel):
+    answers: list[int | None] = Field(max_length=10)
+    remaining_seconds: int | None = Field(default=None, ge=1, le=900)
 
 
 class SavedLearningPathInput(BaseModel):
@@ -1707,13 +1718,174 @@ async def fetch_quiz_study_material_parts(chapter_id: int) -> tuple[list[dict], 
     return parts, source_files
 
 
+def practice_questions(questions):
+    return [{"question": item["question"], "options": item["options"]} for item in questions]
+
+
+async def create_practice_test(student, chapter, test_type, questions, duration):
+    async with get_connection() as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute(
+                """INSERT INTO sgs_student_saved_tests
+                   (student_id, chapter_id, subject_id, chapter_title, test_type, questions, duration_minutes)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING test_id""",
+                (student["student_id"], chapter["chapter_id"], chapter["subject_id"], chapter["chapter_title"],
+                 test_type, Jsonb(questions), duration),
+            )
+            test_id = (await cursor.fetchone())[0]
+        await connection.commit()
+    return test_id
+
+
+async def get_practice_test(student_id, test_id, test_type):
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """SELECT test_id, chapter_id, chapter_title, test_type, questions, duration_minutes, saved_at, saved_progress
+                   FROM sgs_student_saved_tests WHERE test_id = %s AND student_id = %s AND test_type = %s""",
+                (test_id, student_id, test_type),
+            )
+            test = await cursor.fetchone()
+    if test is None:
+        raise HTTPException(404, "Test not found.")
+    return test
+
+
+@app.get("/practice-attempt-history/{test_type}")
+async def list_practice_attempt_history(test_type: Literal["quiz", "mock"], request: IncomingRequest):
+    student = await fetch_current_student_record(await get_verified_student_identity(request))
+    if test_type == "quiz":
+        query = """
+            SELECT r.response_id AS attempt_id, r.chapter_id, c.chapter_name,
+                   COALESCE(s.subject_name, 'Unknown subject') AS subject_name,
+                   r.completed_at AS attempted_at, r.score, r.total_marks
+            FROM sgs_quiz_response r
+            LEFT JOIN sgs_chapter_master c ON c.chapter_id = r.chapter_id
+            LEFT JOIN sgs_subject_master s ON s.subject_id = COALESCE(r.subject_id, c.subject_id)
+            WHERE r.student_id = %s AND r.completed_flag
+              AND LOWER(COALESCE(r.record_status, 'Active')) = 'active'
+            ORDER BY r.completed_at DESC NULLS LAST, r.response_id DESC
+        """
+    else:
+        query = """
+            SELECT r.result_id AS attempt_id, a.chapter_id, c.chapter_name,
+                   COALESCE(NULLIF(BTRIM(a.subject), ''), s.subject_name, 'Unknown subject') AS subject_name,
+                   a.assessment_date AS attempted_at, r.marks_obtained AS score, a.max_marks AS total_marks
+            FROM sgs_assessment_results r
+            JOIN sgs_assessments a USING (assessment_id)
+            LEFT JOIN sgs_chapter_master c ON c.chapter_id = a.chapter_id
+            LEFT JOIN sgs_subject_master s ON s.subject_id = c.subject_id
+            WHERE r.student_id = %s AND a.mock_attempt_id IS NOT NULL
+              AND LOWER(COALESCE(r.record_status, 'Active')) = 'active'
+              AND LOWER(COALESCE(a.record_status, 'Active')) = 'active'
+            ORDER BY a.assessment_date DESC NULLS LAST, r.result_id DESC
+        """
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(query, (student["student_id"],))
+            return {"items": await cursor.fetchall()}
+
+
+@app.get("/saved-practice/{test_type}")
+async def list_saved_practice(test_type: Literal["quiz", "mock"], request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    async with get_connection() as connection:
+        async with connection.cursor(row_factory=dict_row) as cursor:
+            await cursor.execute(
+                """WITH attempts AS (
+                      SELECT saved_test_id AS test_id, score, total_marks, completed_at AS date
+                      FROM sgs_quiz_response
+                      WHERE student_id = %s AND completed_flag AND record_status = 'Active'
+                        AND saved_test_id IS NOT NULL
+                      UNION ALL
+                      SELECT a.saved_test_id, r.marks_obtained, a.max_marks, a.assessment_date
+                      FROM sgs_assessments a JOIN sgs_assessment_results r USING (assessment_id)
+                      WHERE r.student_id = %s AND r.record_status = 'Active'
+                        AND a.record_status = 'Active' AND a.saved_test_id IS NOT NULL
+                   )
+                   SELECT t.test_id, t.chapter_title, s.subject_name, t.duration_minutes, t.saved_at,
+                          COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                              'score', a.score, 'total_marks', a.total_marks, 'date', a.date
+                          ) ORDER BY a.date DESC) FROM attempts a WHERE a.test_id = t.test_id),
+                          '[]'::jsonb) AS attempts
+                   FROM sgs_student_saved_tests t
+                   LEFT JOIN sgs_subject_master s ON s.subject_id = t.subject_id
+                   WHERE t.student_id = %s AND t.test_type = %s AND t.saved_at IS NOT NULL
+                   ORDER BY t.saved_at DESC, t.test_id DESC""",
+                (student["student_id"], student["student_id"], student["student_id"], test_type),
+            )
+            return {"items": await cursor.fetchall()}
+
+
+@app.put("/saved-practice/{test_type}/{test_id}")
+async def save_practice(
+    test_type: Literal["quiz", "mock"], test_id: int, request: IncomingRequest,
+    payload: SavedPracticeProgress | None = None,
+):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    if payload is not None:
+        test = await get_practice_test(student["student_id"], test_id, test_type)
+        questions = test["questions"]
+        if len(payload.answers) != len(questions) or any(
+            answer is not None and not 0 <= answer < len(question["options"])
+            for answer, question in zip(payload.answers, questions)
+        ):
+            raise HTTPException(422, "Invalid saved answers.")
+    progress = Jsonb(payload.model_dump()) if payload is not None else None
+    async with get_connection() as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute(
+                """UPDATE sgs_student_saved_tests SET saved_at = CURRENT_TIMESTAMP,
+                       saved_progress = COALESCE(%s, saved_progress)
+                   WHERE test_id = %s AND student_id = %s AND test_type = %s""",
+                (progress, test_id, student["student_id"], test_type),
+            )
+            if not cursor.rowcount:
+                raise HTTPException(404, "Test not found.")
+        await connection.commit()
+    return {"saved": True}
+
+
+@app.get("/saved-practice/{test_type}/{test_id}")
+async def open_practice(test_type: Literal["quiz", "mock"], test_id: int, request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
+    test = await get_practice_test(student["student_id"], test_id, test_type)
+    await fetch_chapter_for_quiz(test["chapter_id"], student["class_id"])
+    result = {
+        "test_id": test_id, "chapter_id": test["chapter_id"], "chapter_title": test["chapter_title"],
+        "duration_minutes": test["duration_minutes"], "quiz": practice_questions(test["questions"]),
+        "saved_progress": test["saved_progress"],
+    }
+    if test_type == "mock":
+        result["attempt_token"] = create_attempt(student["student_id"], test["chapter_id"], [], test_id=test_id)
+    return result
+
+
+@app.post("/saved-practice/quiz/{test_id}/submit")
+async def submit_practice_quiz(test_id: int, payload: SavedQuizSubmission, request: IncomingRequest):
+    identity = await get_verified_student_identity(request)
+    student = await fetch_student_with_class(identity)
+    test = await get_practice_test(student["student_id"], test_id, "quiz")
+    questions = test["questions"]
+    if len(payload.answers) != len(questions) or any(not 0 <= value < 4 for value in payload.answers):
+        raise HTTPException(422, "Select a valid answer for every question.")
+    await fetch_chapter_for_quiz(test["chapter_id"], student["class_id"])
+    score = sum(value == question["answer"] for value, question in zip(payload.answers, questions))
+    result = await persist_quiz_result(
+        QuizResultInput(student_email=identity, chapter_id=test["chapter_id"], score=score * 5,
+                        total_marks=len(questions) * 5, percentage=round(score * 100 / len(questions), 2)),
+        saved_test_id=test_id, attempt_id=payload.attempt_id,
+    )
+    return {**result, "quiz": questions}
+
+
 @app.post("/ai/generate-quiz")
-async def generate_ai_quiz(payload: QuizGenerationInput):
-    student = await fetch_student_with_class(payload.user_email)
+async def generate_ai_quiz(payload: QuizGenerationInput, request: IncomingRequest):
+    student = await fetch_student_with_class(await get_verified_student_identity(request))
     chapter = await fetch_chapter_for_quiz(payload.chapter_id, student["class_id"])
     resource_parts, source_files = await fetch_quiz_study_material_parts(payload.chapter_id)
     if not resource_parts:
-        raise HTTPException(404, "No readable chapter PDF is available.")
+        raise HTTPException(status_code=404, detail="No readable chapter PDF is available.")
 
     prompt = f"""
         You are an expert school teacher. Generate {payload.question_count} multiple-choice questions
@@ -1756,17 +1928,26 @@ async def generate_ai_quiz(payload: QuizGenerationInput):
     except ValueError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
+    questions = questions[:payload.question_count]
+    if not questions:
+        raise HTTPException(502, "AI did not return valid quiz questions.")
+    test_id = await create_practice_test(student, chapter, "quiz", questions, 30)
     return {
         "chapter_id": chapter["chapter_id"],
         "chapter_title": chapter["chapter_title"],
         "resource_count": len(source_files),
         "source_files": source_files,
-        "quiz": questions[: payload.question_count],
+        "quiz": practice_questions(questions),
+        "test_id": test_id,
     }
 
 
 @app.post("/quiz-results")
 async def save_quiz_result(payload: QuizResultInput):
+    return await persist_quiz_result(payload)
+
+
+async def persist_quiz_result(payload: QuizResultInput, saved_test_id: int | None = None, attempt_id: UUID | None = None):
     try:
         student = await fetch_current_student_record(payload.student_email)
 
@@ -1801,9 +1982,12 @@ async def save_quiz_result(payload: QuizResultInput):
                         total_marks,
                         percentage,
                         attempt_count,
+                        saved_test_id,
+                        saved_practice_attempt_id,
                         completed_at
                     )
-                    VALUES (%s, %s, true, %s, 'Active', 1, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    VALUES (%s, %s, true, %s, 'Active', 1, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (student_id, saved_practice_attempt_id) DO NOTHING
                     RETURNING response_id, student_id, chapter_id, score, total_marks,
                               percentage, attempt_count, completed_flag, completed_at;
                     """,
@@ -1816,9 +2000,22 @@ async def save_quiz_result(payload: QuizResultInput):
                         payload.total_marks,
                         payload.percentage,
                         attempt_count,
+                        saved_test_id,
+                        attempt_id,
                     ),
                 )
                 saved_result = await cursor.fetchone()
+                if saved_result is None:
+                    await cursor.execute(
+                        """SELECT response_id, student_id, chapter_id, score, total_marks, percentage,
+                                  attempt_count, completed_flag, completed_at
+                           FROM sgs_quiz_response WHERE student_id = %s
+                             AND saved_practice_attempt_id = %s AND saved_test_id = %s""",
+                        (student["student_id"], attempt_id, saved_test_id),
+                    )
+                    saved_result = await cursor.fetchone()
+                    if saved_result is None:
+                        raise HTTPException(409, "This quiz attempt is already associated with another test.")
             await connection.commit()
     except HTTPException:
         raise
@@ -1890,7 +2087,7 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
         raise HTTPException(status_code=409, detail="This chapter has no subject mapping.")
     resource_parts, source_files = await fetch_quiz_study_material_parts(payload.chapter_id)
     if not resource_parts:
-        raise HTTPException(404, "No readable chapter PDF is available.")
+        raise HTTPException(status_code=404, detail="No readable chapter PDF is available.")
 
     prompt = f"""
         You are an expert school examiner. Generate exactly {question_count} multiple-choice
@@ -1945,6 +2142,7 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
         )
 
     questions = questions[:question_count]
+    test_id = await create_practice_test(student, chapter, "mock", questions, 15)
     return {
         "chapter_id": chapter["chapter_id"],
         "chapter_title": chapter["chapter_title"],
@@ -1952,8 +2150,9 @@ async def generate_ai_mock_test(payload: MockTestGenerationInput, request: Incom
         "duration_minutes": 15,
         "resource_count": len(source_files),
         "source_files": source_files,
-        "attempt_token": create_attempt(student["student_id"], chapter["chapter_id"], [q["answer"] for q in questions]),
-        "quiz": questions,
+        "test_id": test_id,
+        "attempt_token": create_attempt(student["student_id"], chapter["chapter_id"], [], test_id=test_id),
+        "quiz": practice_questions(questions),
     }
 
 
@@ -1969,19 +2168,23 @@ async def save_mock_test_result(payload: MockTestResultInput, request: IncomingR
     if not subject:
         raise HTTPException(status_code=409, detail="This chapter has no subject mapping.")
 
-    score = sum(answer == expected for answer, expected in zip(payload.answers, attempt["answers"]))
+    test_id = attempt.get("test_id")
+    test = await get_practice_test(student["student_id"], test_id, "mock") if test_id else None
+    questions = test["questions"] if test else None
+    expected_answers = [question["answer"] for question in questions] if test else attempt["answers"]
+    score = sum(answer == expected for answer, expected in zip(payload.answers, expected_answers))
     percentage = score * 20
     try:
         async with get_connection() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
                 await cursor.execute(
                     """INSERT INTO sgs_assessments
-                         (mock_attempt_id, title, chapter_id, assessment_date, max_marks,
+                         (mock_attempt_id, saved_test_id, title, chapter_id, assessment_date, max_marks,
                           class_name, section, class_id, subject, total_students, submitted)
-                       VALUES (%s, %s, %s, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date,
+                       VALUES (%s, %s, %s, %s, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date,
                                5, %s, %s, %s, %s, 1, 1)
                        ON CONFLICT (mock_attempt_id) DO NOTHING RETURNING assessment_id""",
-                    (attempt["attempt"], f"Mock Test - {subject}", chapter["chapter_id"],
+                    (attempt["attempt"], test_id, f"Mock Test - {subject}", chapter["chapter_id"],
                      student["class_name"], student["section"] or "", student["class_id"], subject),
                 )
                 assessment = await cursor.fetchone()
@@ -2005,7 +2208,7 @@ async def save_mock_test_result(payload: MockTestResultInput, request: IncomingR
             await connection.commit()
     except psycopg.Error as error:
         raise HTTPException(status_code=500, detail="Unable to save Mock Test result.") from error
-    return {"result": result}
+    return {"result": result, "quiz": questions}
 
 
 @app.post("/ai/translate-text")

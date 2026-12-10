@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { practiceRequest, PracticeAttemptHistory, PracticeTabs, restorePracticeAnswers, SavedPracticeList, SavedTestItem } from "../saved-practice";
 import AppSelect from "../app-select";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
@@ -34,6 +35,13 @@ export default function QuizzesPage() {
   const [subjectId, setSubjectId] = useState("");
   const [chapters, setChapters] = useState([]);
   const [chapterId, setChapterId] = useState("");
+  const [attemptId, setAttemptId] = useState(null);
+  const [testId, setTestId] = useState(null);
+  const [practiceView, setPracticeView] = useState("generate");
+  const showSaved = practiceView === "saved";
+  const showHistory = practiceView === "history";
+  const [libraryBusy, setLibraryBusy] = useState(false);
+  const [libraryError, setLibraryError] = useState("");
   const [questions, setQuestions] = useState([]);
   const [chapterTitle, setChapterTitle] = useState("Select Chapter");
   const [answers, setAnswers] = useState({});
@@ -196,6 +204,8 @@ export default function QuizzesPage() {
       }
 
       setQuestions(generatedQuestions);
+      setTestId(data.test_id);
+      setAttemptId(crypto.randomUUID());
       setChapterTitle(data.chapter_title || selectedChapter.content_title);
       const resourceMessage = data.resource_count > 0
         ? ` Generated from ${data.resource_count} uploaded study material${data.resource_count === 1 ? "" : "s"}.`
@@ -210,7 +220,7 @@ export default function QuizzesPage() {
   }
 
   async function handleSubmit() {
-    if (!allAnswered || !selectedChapter || savingResult) {
+    if (!allAnswered || !testId || !attemptId || savingResult) {
       return;
     }
 
@@ -225,33 +235,59 @@ export default function QuizzesPage() {
         throw new Error("Logged-in student identity is unavailable.");
       }
 
-      const percentage = totalMarks > 0 ? Number(((marks / totalMarks) * 100).toFixed(2)) : 0;
-      const response = await fetch(`${API_BASE_URL}/quiz-results`, {
+      const data = await practiceRequest(`/saved-practice/quiz/${testId}/submit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({
-          student_email: studentEmail,
-          chapter_id: Number(chapterId),
-          score: marks,
-          total_marks: totalMarks,
-          percentage
-        })
+        body: JSON.stringify({ attempt_id: attemptId, answers: questions.map((_, index) => answers[index]) })
       });
-      const data = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
-        throw new Error(typeof data.detail === "string" ? data.detail : "Unable to save quiz result.");
-      }
-
+      setQuestions(data.quiz);
       setSubmitted(true);
-      await loadSavedResults(studentEmail);
+      await loadSavedResults(studentEmail).catch(() => {});
       setStatus("Quiz auto-corrected and result saved.");
     } catch (saveError) {
       setError(saveError.message || "Unable to save quiz result.");
       setStatus("");
     } finally {
       setSavingResult(false);
+    }
+  }
+
+  async function saveQuiz() {
+    setLibraryBusy(true);
+    setLibraryError("");
+    try {
+      await practiceRequest(`/saved-practice/quiz/${testId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answers: questions.map((_, index) => answers[index] ?? null) })
+      });
+      setStatus("Quiz saved.");
+    } catch (failure) {
+      setLibraryError(failure.message);
+    } finally {
+      setLibraryBusy(false);
+    }
+  }
+
+  async function openQuiz(id) {
+    setLibraryBusy(true);
+    setLibraryError("");
+    try {
+      const data = await practiceRequest(`/saved-practice/quiz/${id}`);
+      setTestId(data.test_id);
+      setAttemptId(crypto.randomUUID());
+      setQuestions(data.quiz);
+      setChapterTitle(data.chapter_title);
+      setAnswers(restorePracticeAnswers(data.saved_progress));
+      setSubmitted(false);
+      setQuizRequested(true);
+      setStatus("");
+      setError("");
+      setPracticeView("generate");
+    } catch (failure) {
+      setLibraryError(failure.message);
+    } finally {
+      setLibraryBusy(false);
     }
   }
 
@@ -281,7 +317,13 @@ export default function QuizzesPage() {
       <section className="module-page">
         <StudyTabs />
         <div className="module-content-area">
-          <div className="quiz-layout">
+          <PracticeTabs saved={showSaved} history={showHistory} onHistory={() => setPracticeView("history")} onChange={(saved) => setPracticeView(saved ? "saved" : "generate")} generateLabel={showSaved || showHistory ? "Back to Quiz" : null} savedLabel="Saved Quizzes" disabled={loading || savingResult || libraryBusy} />
+          {libraryError && <p role="alert">{libraryError}</p>}
+          {showHistory ? <PracticeAttemptHistory testType="quiz" /> : showSaved ? (
+            <SavedPracticeList path="/saved-practice/quiz" emptyText="No saved quizzes yet." renderItem={(item) => (
+              <SavedTestItem key={item.test_id} item={item} disabled={libraryBusy} onOpen={() => openQuiz(item.test_id)} />
+            )} />
+          ) : <div className="quiz-layout">
             <article className="module-card quiz-card">
               <div className="card-title-row material-title-row">
                 <div>
@@ -377,6 +419,9 @@ export default function QuizzesPage() {
                       <button className="primary-button" type="button" onClick={handleSubmit} disabled={!allAnswered || submitted || savingResult}>
                         {savingResult ? "Saving..." : "Submit Quiz"}
                       </button>
+                      <button className="soft-button" type="button" onClick={saveQuiz} disabled={!testId || libraryBusy || savingResult}>
+                        {libraryBusy ? "Saving..." : "Save Quiz"}
+                      </button>
                       <button className="soft-button" type="button" onClick={handleReset}>Reset</button>
                     </div>
                   )}
@@ -407,7 +452,7 @@ export default function QuizzesPage() {
                 </div>
               )}
             </article>
-          </div>
+          </div>}
           <div className="note-box">Click Ask AI to generate a fresh quiz from the selected chapter, then submit for auto correction.</div>
         </div>
       </section>

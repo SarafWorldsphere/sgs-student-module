@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
+import { practiceRequest, PracticeAttemptHistory, PracticeTabs, restorePracticeAnswers, SavedPracticeList, SavedTestItem } from "../saved-practice";
 import AppSelect from "../app-select";
 import DashboardShell from "../dashboard-shell";
 import StudyTabs from "../study-tabs";
@@ -67,6 +68,13 @@ function formatMockTimer(totalSeconds) {
 }
 
 function MockTestView() {
+  const [testId, setTestId] = useState(null);
+  const [practiceView, setPracticeView] = useState("generate");
+  const showSaved = practiceView === "saved";
+  const showHistory = practiceView === "history";
+  const [libraryStatus, setLibraryStatus] = useState("");
+  const [libraryBusy, setLibraryBusy] = useState(false);
+  const [libraryError, setLibraryError] = useState("");
   const [studentEmail, setStudentEmail] = useState("");
   const [subjects, setSubjects] = useState([]);
   const [subjectId, setSubjectId] = useState("");
@@ -198,6 +206,7 @@ function MockTestView() {
         throw new Error(typeof data.detail === "string" ? data.detail : "Unable to save Mock Test result.");
       }
       setSavedResult(data.result);
+      if (data.quiz) setQuestions(data.quiz);
       setPhase("results");
     } catch (submitError) {
       setSaveError(submitError.message || "Unable to save Mock Test result.");
@@ -208,7 +217,7 @@ function MockTestView() {
   }, [answers, attemptToken, questions]);
 
   useEffect(() => {
-    if (phase !== "testing" || savingResult || saveError) return undefined;
+    if (phase !== "testing" || savingResult || saveError || libraryBusy) return undefined;
 
     if (timeLeft <= 0) {
       void submitMockTest(true);
@@ -217,7 +226,7 @@ function MockTestView() {
 
     const timerId = window.setTimeout(() => setTimeLeft((current) => Math.max(0, current - 1)), 1000);
     return () => window.clearTimeout(timerId);
-  }, [phase, timeLeft, savingResult, saveError, submitMockTest]);
+  }, [phase, timeLeft, savingResult, saveError, libraryBusy, submitMockTest]);
 
   async function generateMockTest() {
     if (!selectedChapter) {
@@ -257,10 +266,11 @@ function MockTestView() {
       }
 
       setQuestions(generatedQuestions);
-      setAttemptToken(data.attempt_token);
+      setTestId(data.test_id);
+      setLibraryStatus("");
       setChapterTitle(data.chapter_title || selectedChapter.content_title);
       setTimeLeft(Number(data.duration_minutes || 15) * 60);
-      setPhase("testing");
+      setPhase("preview");
     } catch (generationError) {
       setError(
         generationError.name === "AbortError"
@@ -269,6 +279,60 @@ function MockTestView() {
       );
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function saveMock() {
+    setLibraryBusy(true);
+    setLibraryError("");
+    setLibraryStatus("");
+    try {
+      await practiceRequest(`/saved-practice/mock/${testId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          answers: questions.map((_, index) => answers[index] ?? null),
+          remaining_seconds: phase === "results" ? null : timeLeft
+        })
+      });
+      setLibraryStatus("Mock test saved.");
+      if (phase === "testing") {
+        setPhase("setup");
+        setPracticeView("saved");
+      }
+    } catch (failure) {
+      setLibraryError(failure.message);
+    } finally {
+      setLibraryBusy(false);
+    }
+  }
+
+  async function openMock(id, start) {
+    setLibraryBusy(true);
+    setLibraryError("");
+    setLibraryStatus("");
+    try {
+      const data = await practiceRequest(`/saved-practice/mock/${id}`);
+      setTestId(data.test_id);
+      setQuestions(data.quiz);
+      setChapterTitle(data.chapter_title);
+      setAttemptToken(data.attempt_token);
+      setTimeLeft(data.saved_progress?.remaining_seconds ?? data.duration_minutes * 60);
+      const restoredAnswers = restorePracticeAnswers(data.saved_progress);
+      setAnswers(restoredAnswers);
+      setReviewed([]);
+      const firstUnanswered = data.quiz.findIndex((_, index) => restoredAnswers[index] == null);
+      setCurrentQuestion(Math.max(0, firstUnanswered));
+      setSavedResult(null);
+      setAutoSubmitted(false);
+      setSaveError("");
+      setPracticeView("generate");
+      const resume = data.saved_progress?.remaining_seconds != null;
+      setPhase(start || resume ? "testing" : "preview");
+    } catch (failure) {
+      setLibraryError(failure.message);
+    } finally {
+      setLibraryBusy(false);
     }
   }
 
@@ -293,16 +357,41 @@ function MockTestView() {
     setTimeLeft(MOCK_TEST_DURATION_SECONDS);
     setPhase("setup");
     setError("");
+    setSaveError("");
+    setLibraryError("");
+    setLibraryStatus("");
+    setSavedResult(null);
     setAutoSubmitted(false);
     setShowSubmitConfirmation(false);
-    setChapterTitle(selectedChapter.title);
+    setChapterTitle(selectedChapter?.content_title ?? "");
   }
 
   const percentage = Number(savedResult?.percentage ?? 0);
+  const backTabLabel = showSaved || showHistory
+    ? (phase === "results" ? "Back to Result" : "Back to Mock Test")
+    : null;
 
   return (
     <section className="mock-test-view">
-      {phase === "setup" && (
+      <PracticeTabs saved={showSaved} history={showHistory} onHistory={() => setPracticeView("history")} onChange={(saved) => setPracticeView(saved ? "saved" : "generate")} generateLabel={backTabLabel} savedLabel="Saved Mock Tests" disabled={loading || libraryBusy || phase === "testing"} />
+      {libraryError && <p role="alert">{libraryError}</p>}
+      {libraryStatus && <div className="learning-status success" role="status">{libraryStatus}</div>}
+      {showHistory && <PracticeAttemptHistory testType="mock" />}
+      {showSaved && <SavedPracticeList path="/saved-practice/mock" emptyText="No saved mock tests yet." renderItem={(item) => (
+        <SavedTestItem key={item.test_id} item={item} disabled={libraryBusy} onOpen={() => openMock(item.test_id, false)} />
+      )} />}
+      {!showSaved && !showHistory && phase === "preview" && (
+        <article className="module-card">
+          <h2>{chapterTitle}</h2>
+          <ol>{questions.map((item, index) => <li key={index}>{item.question}</li>)}</ol>
+          <div className="quiz-submit-row">
+            <button className="primary-button" type="button" disabled={libraryBusy} onClick={() => openMock(testId, true)}>Start Mock Test</button>
+            <button className="soft-button" type="button" disabled={libraryBusy || !testId} onClick={saveMock}>Save Mock Test</button>
+            <button className="soft-button" type="button" disabled={libraryBusy} onClick={() => setPhase("setup")}>Back</button>
+          </div>
+        </article>
+      )}
+      {!showSaved && !showHistory && phase === "setup" && (
         <article className="module-card mock-test-setup-card">
           <div className="mock-test-setup-copy">
             <span className="mock-test-kicker">AI-powered practice exam</span>
@@ -353,14 +442,14 @@ function MockTestView() {
           {error && <div className="learning-status error" role="alert">{error}</div>}
           <div className="quiz-submit-row">
             <button className="primary-button" type="button" onClick={generateMockTest} disabled={loading || loadingChapters || !selectedChapter}>
-              {loading ? "AI is generating 5 questions..." : "Generate Mock Test"}
+              {loading ? "AI is generating 5 questions..." : "Ask AI"}
             </button>
           </div>
           {loading && <p className="mock-generation-note">This may take a few seconds. Questions are generated only from the selected chapter content.</p>}
         </article>
       )}
 
-      {(phase === "testing" || phase === "results") && (
+      {!showSaved && !showHistory && (phase === "testing" || phase === "results") && (
         <div className="mock-test-layout">
           <article className="module-card mock-question-card">
             <div className="mock-question-head">
@@ -374,7 +463,7 @@ function MockTestView() {
             </div>
 
             {activeQuestion && (
-              <fieldset className="quiz-question mock-question" disabled={phase === "results" || savingResult || Boolean(saveError) || timeLeft <= 0}>
+              <fieldset className="quiz-question mock-question" disabled={phase === "results" || savingResult || libraryBusy || Boolean(saveError) || timeLeft <= 0}>
                 <legend>{currentQuestion + 1}. {activeQuestion.question}</legend>
                 <div className="quiz-options">
                   {activeQuestion.options.map((option, optionIndex) => {
@@ -442,7 +531,10 @@ function MockTestView() {
                   <div><span>Unanswered</span><strong>{5 - answeredCount}</strong></div>
                 </div>
                 {saveError && <div className="learning-status error" role="alert">{saveError}</div>}
-                <button className="primary-button mock-submit-button" type="button" disabled={savingResult}
+                <button className="soft-button" type="button" disabled={libraryBusy || savingResult || timeLeft <= 0 || !testId} onClick={saveMock}>
+                  {libraryBusy ? "Saving..." : "Save & Exit"}
+                </button>
+                <button className="primary-button mock-submit-button" type="button" disabled={savingResult || libraryBusy}
                   onClick={() => saveError ? void submitMockTest() : setShowSubmitConfirmation(true)}>
                   {savingResult ? "Saving..." : saveError ? "Retry Saving" : "Submit Mock Test"}
                 </button>
@@ -457,7 +549,10 @@ function MockTestView() {
                 <p className="mock-result-message">
                   {percentage >= 80 ? "Excellent work!" : percentage >= 60 ? "Good attempt—review the explanations." : "Keep practicing this chapter."}
                 </p>
-                <button className="primary-button mock-submit-button" type="button" onClick={resetMockTest}>Generate New Test</button>
+                <button className="soft-button" type="button" disabled={libraryBusy || !testId} onClick={saveMock}>
+                  Save Mock Test
+                </button>
+                <button className="primary-button mock-submit-button" type="button" disabled={libraryBusy} onClick={resetMockTest}>Generate New Test</button>
               </>
             )}
           </aside>
