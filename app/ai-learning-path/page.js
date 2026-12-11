@@ -1,11 +1,13 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useMemo, useState } from "react";
 import AppSelect from "../app-select";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
 import DashboardShell from "../dashboard-shell";
 import StudyTabs from "../study-tabs";
+import SubjectLearningPath from "./subject-learning-path";
 
 const API_BASE_URL = getApiBaseUrl();
 const learnerTracks = [
@@ -30,7 +32,7 @@ const learnerTracks = [
 ];
 
 async function fetchJson(url, options = {}) {
-  const response = await fetch(url, options);
+  const response = await studentFetch(url, options);
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
@@ -49,6 +51,19 @@ function metricValue(value) {
 }
 
 export default function AiLearningPathPage() {
+  const [enabled, setEnabled] = useState(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchJson(API_BASE_URL + "/public/tenant-config", { signal: controller.signal })
+      .then((config) => setEnabled(Boolean(config.subject_learning_path)))
+      .catch((error) => { if (error.name !== "AbortError") setEnabled(false); });
+    return () => controller.abort();
+  }, []);
+  if (enabled === null) return <DashboardShell><p role="status">Loading learning path...</p></DashboardShell>;
+  return enabled ? <SubjectLearningPath /> : <LegacyLearningPath />;
+}
+
+function LegacyLearningPath() {
   const [student, setStudent] = useState(null);
   const [studentEmail, setStudentEmail] = useState("");
   const [performance, setPerformance] = useState(null);

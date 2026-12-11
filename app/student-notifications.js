@@ -1,3 +1,4 @@
+import { studentFetch } from "./student-fetch";
 import { getApiBaseUrl } from "./api-base-url";
 
 const API_BASE_URL = getApiBaseUrl();
@@ -10,7 +11,7 @@ export async function loadStudentNotifications(identity) {
 
   if (!notificationRequest || notificationIdentity !== normalizedIdentity) {
     notificationIdentity = normalizedIdentity;
-    notificationRequest = fetch(
+    notificationRequest = studentFetch(
       `${API_BASE_URL}/notifications?${new URLSearchParams({ email: identity }).toString()}`,
       { cache: "no-store" }
     ).then(async (response) => {

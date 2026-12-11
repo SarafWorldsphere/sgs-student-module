@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useRef, useState } from "react";
 import AppSelect from "../app-select";
 import { getApiBaseUrl } from "../api-base-url";
@@ -12,14 +13,13 @@ const API_BASE_URL = getApiBaseUrl();
 
 const languages = translatorLanguages;
 
-const sampleText = "Democracy means that people choose their representatives through regular elections.";
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    return await fetch(url, {
+    return await studentFetch(url, {
       ...options,
       signal: controller.signal
     });
@@ -31,7 +31,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
 export default function AiTranslatorPage() {
   const [sourceLanguage, setSourceLanguage] = useState("English");
   const [targetLanguage, setTargetLanguage] = useState("Hindi");
-  const [text, setText] = useState(sampleText);
+  const [text, setText] = useState("");
   const [translatedText, setTranslatedText] = useState("");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");

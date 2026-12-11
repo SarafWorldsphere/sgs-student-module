@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from "./api-base-url";
+import { studentFetch } from "./student-fetch";
 
 const CONFIGURED_LOGIN_SERVICE_URL = (process.env.NEXT_PUBLIC_LOGIN_URL || "").trim().replace(/\/+$/, "");
 const API_BASE_URL = getApiBaseUrl();
@@ -19,6 +20,9 @@ function waitForSessionRetry(delayMs) {
 
 export function getSessionUserIdentity(session) {
   const user = session?.user || {};
+  if (user.studentLogin?.method === "phone" && typeof user.studentLogin.identifier === "string") {
+    return user.studentLogin.identifier;
+  }
   const candidates = [
     user.email,
     user.phone,
@@ -61,6 +65,16 @@ export function getSessionUserIdentity(session) {
 export async function getLoggedInUserEmail() {
   if (!sessionPromise) {
     sessionPromise = (async () => {
+      try {
+        const response = await studentFetch(`${API_BASE_URL}/students/current?selected=true`, { cache: "no-store" });
+        if (response.ok) {
+          const { student } = await response.json();
+          const identity = student?.student_email?.trim() || String(student?.student_phone ?? "").trim();
+          if (identity) return identity;
+        }
+      } catch {
+        // Older deployments may obtain their student identity from the login service.
+      }
       for (let attempt = 0; attempt < 4; attempt += 1) {
         try {
           const response = await fetch(`${getLoginServiceUrl()}/api/auth/session`, {
@@ -83,7 +97,7 @@ export async function getLoggedInUserEmail() {
         const demoEmail = process.env.NEXT_PUBLIC_DEMO_STUDENT_EMAIL?.trim();
         if (demoEmail) return demoEmail;
         try {
-          const response = await fetch(`${API_BASE_URL}/students/current`);
+          const response = await studentFetch(`${API_BASE_URL}/students/current`);
           if (response.ok) {
             const data = await response.json().catch(() => ({}));
             return data?.student?.student_email?.trim() || null;

@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useState } from "react";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
@@ -45,7 +46,7 @@ export default function TimetablePage() {
         if (!email) throw new Error("Your login session is unavailable. Please sign in again.");
         const params = new URLSearchParams({ email, schedule_type: schedule });
         if (year) params.set("academic_year", year);
-        const response = await fetch(`${getApiBaseUrl()}/timetable?${params}`, {
+        const response = await studentFetch(`${getApiBaseUrl()}/timetable?${params}`, {
           credentials: "include", cache: "no-store", signal: controller.signal
         });
         const payload = await response.json().catch(() => ({}));

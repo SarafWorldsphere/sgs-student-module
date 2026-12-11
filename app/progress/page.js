@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useState } from "react";
 import { getApiBaseUrl } from "../api-base-url";
 import AppSelect from "../app-select";
@@ -53,7 +54,7 @@ export default function ProgressPage() {
         const params = new URLSearchParams({ email: identity });
         if (academicYear) params.set("academic_year", academicYear);
         if (period !== "overall") params.set("month", period);
-        const response = await fetch(`${API_BASE_URL}/student-progress?${params}`, { cache: "no-store" });
+        const response = await studentFetch(`${API_BASE_URL}/student-progress?${params}`, { cache: "no-store" });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load progress report.");
         if (cancelled) return;

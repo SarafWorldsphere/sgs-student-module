@@ -17,35 +17,38 @@ def create_student_analysis_router(
     ):
         student = await fetch_current_student_record(email)
         query = """
-            SELECT
-                assessment.title,
-                assessment.assessment_date,
-                assessment.max_marks,
-                assessment.subject,
-                result.marks_obtained,
-                COALESCE(
-                    result.percentage,
-                    CASE
-                        WHEN assessment.max_marks > 0
-                        THEN ROUND(result.marks_obtained * 100 / assessment.max_marks, 2)
-                        ELSE 0
-                    END
-                ) AS percentage
+            SELECT COALESCE(NULLIF(BTRIM(exam.exam_name),''), assessment.title) AS title,
+                   assessment.assessment_date, assessment.max_marks, assessment.subject,
+                   result.marks_obtained,
+                   COALESCE(result.percentage, result.marks_obtained * 100.0 / NULLIF(assessment.max_marks,0)) AS percentage,
+                   exam.academic_year,
+                   CASE WHEN assessment.mock_attempt_id IS NOT NULL THEN 'mock:' || result.result_id END AS attempt_key
             FROM assessment_results result
-            INNER JOIN assessments assessment
-              ON assessment.assessment_id = result.assessment_id
-            WHERE result.student_id = %s
-              AND result.record_status = 'Active'
-              AND assessment.record_status = 'Active'
-              AND COALESCE(result.is_absent, false) = false
-              AND NULLIF(BTRIM(assessment.subject), '') IS NOT NULL
-            ORDER BY assessment.assessment_date, assessment.assessment_id;
+            JOIN assessments assessment ON assessment.tenant_id=result.tenant_id
+                                       AND assessment.assessment_id=result.assessment_id
+            LEFT JOIN exam_master exam ON exam.tenant_id=assessment.tenant_id AND exam.exam_id=assessment.exam_id
+            WHERE result.student_id=%s AND (assessment.class_id=%s OR assessment.class_id IS NULL)
+              AND result.record_status='Active' AND assessment.record_status='Active'
+              AND NOT COALESCE(result.is_absent,false)
+              AND NULLIF(BTRIM(assessment.subject),'') IS NOT NULL
+              AND (result.percentage IS NOT NULL OR (result.marks_obtained IS NOT NULL AND assessment.max_marks > 0))
+            UNION ALL
+            SELECT 'Quiz', COALESCE(r.completed_at,r.created_datetime)::date, r.total_marks,
+                   s.subject_name, r.score,
+                   COALESCE(r.percentage,r.score * 100.0 / NULLIF(r.total_marks,0)),
+                   NULL, 'quiz:' || r.response_id
+            FROM quiz_response r
+            JOIN subject_master s ON s.tenant_id=r.tenant_id AND s.subject_id=r.subject_id
+            WHERE r.student_id=%s AND s.class_id=%s AND r.completed_flag IS TRUE
+              AND COALESCE(r.record_status,'Active')='Active'
+              AND (r.percentage IS NOT NULL OR (r.score IS NOT NULL AND r.total_marks > 0))
+            ORDER BY assessment_date NULLS LAST;
         """
 
         try:
             async with get_connection() as connection:
                 async with connection.cursor(row_factory=dict_row) as cursor:
-                    await cursor.execute(query, (student["student_id"],))
+                    await cursor.execute(query, (student["student_id"], student["class_id"]) * 2)
                     rows = await cursor.fetchall()
         except psycopg.errors.UndefinedTable as error:
             raise HTTPException(status_code=500, detail="Assessment analysis tables are missing.") from error
@@ -53,7 +56,7 @@ def create_student_analysis_router(
             raise HTTPException(status_code=500, detail="Unable to fetch student analysis.") from error
 
         subject_values: dict[str, list[float]] = {}
-        test_groups: dict[tuple[str, str], dict] = {}
+        test_groups: dict[tuple[str, str, str | None], dict] = {}
         all_percentages: list[float] = []
 
         for row in rows:
@@ -67,7 +70,7 @@ def create_student_analysis_router(
 
             subject_values.setdefault(subject, []).append(percentage)
             group = test_groups.setdefault(
-                (test_name, date_value),
+                (test_name, date_value, row["attempt_key"]),
                 {
                     "test_name": test_name,
                     "assessment_date": date_value,
@@ -126,11 +129,10 @@ def create_student_analysis_router(
                 }
             )
 
-        dated_rows = [row for row in rows if row["assessment_date"]]
-        academic_year = "2026-27"
-        if dated_rows:
-            start_year = min(row["assessment_date"] for row in dated_rows).year
-            academic_year = f"{start_year}-{str(start_year + 1)[-2:]}"
+        academic_year = next(
+            (row["academic_year"] for row in reversed(rows) if row["academic_year"]),
+            student.get("academic_year"),
+        )
 
         return {
             "student": {

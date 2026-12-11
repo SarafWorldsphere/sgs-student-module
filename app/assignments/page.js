@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useRef, useState } from "react";
 import { getApiBaseUrl } from "../api-base-url";
 import DashboardShell from "../dashboard-shell";
@@ -87,7 +88,7 @@ export default function AssignmentsPage() {
       const params = new URLSearchParams();
       if (studentEmail) params.set("email", studentEmail);
       const query = params.toString();
-      const response = await fetch(`${API_BASE_URL}/assignments/current${query ? `?${query}` : ""}`);
+      const response = await studentFetch(`${API_BASE_URL}/assignments/current${query ? `?${query}` : ""}`);
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
@@ -188,7 +189,7 @@ export default function AssignmentsPage() {
     try {
       const studentEmail = await getLoggedInUserEmail();
       const fileContentBase64 = await fileToBase64(selectedFile);
-      const response = await fetch(`${API_BASE_URL}/assignments/submit`, {
+      const response = await studentFetch(`${API_BASE_URL}/assignments/submit`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json"

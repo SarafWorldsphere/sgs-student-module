@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { getApiBaseUrl } from "../api-base-url";
@@ -19,7 +20,7 @@ export default function HelpPage() {
 
     async function loadHelpSupport() {
       try {
-        const response = await fetch(`${API_BASE_URL}/help-support`);
+        const response = await studentFetch(`${API_BASE_URL}/help-support`);
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
           throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load help information.");

@@ -240,6 +240,50 @@ class ApiRegressionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIn('not authorized', response.json()['detail'])
 
+    def test_shared_contact_uses_only_the_signed_student_selection(self):
+        import base64
+        import hashlib
+        import hmac
+        import json
+        import time
+
+        sss = School('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'sss-test', 'active', 'rls', {})
+        set_school_lookup(lambda host: sss if host == 'sss.localhost' else None)
+        self.pool.conn.fetchone.return_value = {
+            'student_id': 42, 'full_name': 'Second student', 'class_id': 8,
+            'class_name': '8', 'section': 'A', 'roll_no': '17', 'admission_no': 'A42',
+        }
+        secret = 'local-test-selection-secret-at-least-thirty-two-bytes'
+
+        def encode(value):
+            return base64.urlsafe_b64encode(value).decode().rstrip('=')
+
+        def ticket(tenant_id, expires):
+            payload = encode(json.dumps({
+                'aud': 'sss-student-selection', 'tenantId': tenant_id,
+                'studentId': '42', 'exp': expires,
+            }).encode())
+            signature = encode(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest())
+            return f'{payload}.{signature}'
+
+        now = int(time.time())
+        signed = ticket(str(sss.tenant_id), now + 60)
+        with patch.dict(os.environ, {'STUDENT_SELECTION_SECRET': secret}):
+            with TestClient(main.app, base_url='http://sss.localhost') as client:
+                for invalid in ('', signed + 'x', ticket(str(sss.tenant_id), now - 1),
+                                ticket('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', now + 60)):
+                    client.cookies.set('sss_student_selection', invalid)
+                    self.assertEqual(client.get('/students/current').status_code, 401)
+                client.cookies.set('sss_student_selection', signed)
+                denied = client.get('/student-performance-summary', params={'student_id': 43})
+                self.assertEqual(denied.status_code, 403)
+                response = client.get('/students/current', params={'email': 'family@example.com'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['student']['student_id'], 42)
+        sql, params = self.pool.conn.execute.await_args_list[-1].args
+        self.assertIn('student.student_id = %s', sql)
+        self.assertEqual(params, (42,))
+
     def test_student_analysis_factory_stays_synchronous(self):
         self.pool.conn.fetchone.return_value = {'student_id': 1, 'full_name': 'Demo', 'student_email': 'test@example.com',
                                                'class_id': 8, 'class_name': '8', 'section': 'A', 'roll_no': '1', 'admission_no': 'T1'}
