@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "./student-fetch";
 import { useEffect, useMemo, useRef, useState } from "react";
 import AppSelect from "./app-select";
 import { getApiBaseUrl } from "./api-base-url";
@@ -66,8 +67,8 @@ export default function ChapterSelector({ showReader = false }) {
         if (!email) throw new Error("Logged-in student email is unavailable.");
         const emailParams = new URLSearchParams({ email });
         const [classesResponse, studentResponse] = await Promise.all([
-          fetch(`${API_BASE_URL}/classes?${emailParams.toString()}`),
-          fetch(`${API_BASE_URL}/students/current?${emailParams.toString()}`)
+          studentFetch(`${API_BASE_URL}/classes?${emailParams.toString()}`),
+          studentFetch(`${API_BASE_URL}/students/current?${emailParams.toString()}`)
         ]);
         const classesData = await classesResponse.json().catch(() => ({}));
         const studentData = await studentResponse.json().catch(() => ({}));
@@ -132,7 +133,7 @@ export default function ChapterSelector({ showReader = false }) {
 
       try {
         const params = new URLSearchParams({ class_id: selectedClass, email: studentEmail });
-        const response = await fetch(`${API_BASE_URL}/subjects?${params.toString()}`);
+        const response = await studentFetch(`${API_BASE_URL}/subjects?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
 
         if (!response.ok) {
@@ -183,7 +184,7 @@ export default function ChapterSelector({ showReader = false }) {
           subject_id: selectedSubject,
           email: studentEmail
         });
-        const response = await fetch(`${API_BASE_URL}/chapter-content-list?${params.toString()}`);
+        const response = await studentFetch(`${API_BASE_URL}/chapter-content-list?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
 
         if (!response.ok) {
@@ -344,7 +345,7 @@ export default function ChapterSelector({ showReader = false }) {
         chapter_content_id: selectedChapter,
         email: studentEmail
       });
-      const response = await fetch(`${API_BASE_URL}/chapter-content?${params.toString()}`);
+      const response = await studentFetch(`${API_BASE_URL}/chapter-content?${params.toString()}`);
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {

@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "../student-fetch";
 import { useEffect, useState } from "react";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
@@ -76,7 +77,7 @@ export default function StudentAnalysisView() {
         if (!email) {
           throw new Error("Logged-in student email is unavailable.");
         }
-        const response = await fetch(`${API_BASE_URL}/student-analysis?email=${encodeURIComponent(email)}`);
+        const response = await studentFetch(`${API_BASE_URL}/student-analysis?email=${encodeURIComponent(email)}`);
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
           throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load student analysis.");

@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "./student-fetch";
 import { useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { getApiBaseUrl } from "./api-base-url";
@@ -63,7 +64,7 @@ function restoreEnglish() {
 
 async function translateChunk(texts, targetLanguage) {
   const userEmail = await getLoggedInUserEmail();
-  const response = await fetch(`${API_BASE_URL}/ai/translate-batch`, {
+  const response = await studentFetch(`${API_BASE_URL}/ai/translate-batch`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({

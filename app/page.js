@@ -34,7 +34,6 @@ const panels = [
       ["monitor", "1) Mock Test", "/assessments?view=mock-test"],
       ["target", "2) Competitive Exams", "/assessments?view=competitive-exams"],
       ["chart", "3) Student Analysis", "/assessments?view=student-analysis"],
-      ["note", "4) Teacher Remark", "/assessments?view=teacher-remark"]
     ]
   }
 ];

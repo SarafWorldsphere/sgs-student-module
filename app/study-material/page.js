@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { studentFetch } from "../student-fetch";
+
+import { useEffect, useState } from "react";
 import AppSelect from "../app-select";
 import { getApiBaseUrl } from "../api-base-url";
 import { getLoggedInUserEmail } from "../login-session";
@@ -9,8 +11,8 @@ import StudyTabs from "../study-tabs";
 
 const API_BASE_URL = getApiBaseUrl();
 
-async function fetchJson(url) {
-  const response = await fetch(url);
+async function fetchJson(url, signal) {
+  const response = await studentFetch(url, { credentials: "include", cache: "no-store", signal });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(typeof data.detail === "string" ? data.detail : "Unable to load study material.");
@@ -19,46 +21,38 @@ async function fetchJson(url) {
 }
 
 export default function StudyMaterialPage() {
-  const [classes, setClasses] = useState([]);
   const [subjects, setSubjects] = useState([]);
-  const [materialOptions, setMaterialOptions] = useState([]);
-  const [selectedClass, setSelectedClass] = useState("");
+  const [studentClassId, setStudentClassId] = useState("");
   const [selectedSubject, setSelectedSubject] = useState("");
-  const [selectedMaterial, setSelectedMaterial] = useState("");
+  const [selectedChapter, setSelectedChapter] = useState("");
   const [studentEmail, setStudentEmail] = useState("");
   const [materials, setMaterials] = useState([]);
   const [previewMaterial, setPreviewMaterial] = useState(null);
   const [loading, setLoading] = useState(false);
   const [loadingSubjects, setLoadingSubjects] = useState(false);
-  const [loadingOptions, setLoadingOptions] = useState(false);
-  const requestVersion = useRef(0);
-
-  useEffect(() => () => { requestVersion.current += 1; }, []);
-  const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
 
-    async function loadClasses() {
+    async function loadStudentClass() {
       try {
         const email = await getLoggedInUserEmail();
         if (!email) throw new Error("Logged-in student email is unavailable.");
-        const data = await fetchJson(`${API_BASE_URL}/classes?${new URLSearchParams({ email }).toString()}`);
-        const availableClasses = Array.isArray(data.classes) ? data.classes : [];
+        const data = await fetchJson(`${API_BASE_URL}/students/current`);
+        if (!data.student?.class_id) throw new Error("No class is assigned to this student.");
         if (!cancelled) {
           setStudentEmail(email);
-          setClasses(availableClasses);
-          setSelectedClass(String(availableClasses[0]?.class_id || ""));
+          setStudentClassId(String(data.student.class_id));
         }
       } catch (loadError) {
         if (!cancelled) {
-          setError(loadError.message || "Unable to load classes.");
+          setError(loadError.message || "Unable to load student class.");
         }
       }
     }
 
-    loadClasses();
+    loadStudentClass();
     return () => {
       cancelled = true;
     };
@@ -67,16 +61,12 @@ export default function StudyMaterialPage() {
   useEffect(() => {
     let cancelled = false;
     setSelectedSubject("");
-    requestVersion.current += 1;
-    setLoading(false);
-    setSelectedMaterial("");
+    setSelectedChapter("");
     setSubjects([]);
-    setMaterialOptions([]);
     setMaterials([]);
     setPreviewMaterial(null);
-    setHasLoaded(false);
 
-    if (!selectedClass || !studentEmail) {
+    if (!studentClassId || !studentEmail) {
       return () => {
         cancelled = true;
       };
@@ -86,7 +76,7 @@ export default function StudyMaterialPage() {
       setLoadingSubjects(true);
       setError("");
       try {
-        const params = new URLSearchParams({ class_id: selectedClass, email: studentEmail });
+        const params = new URLSearchParams({ class_id: studentClassId, email: studentEmail });
         const data = await fetchJson(`${API_BASE_URL}/subjects?${params.toString()}`);
         if (!cancelled) {
           setSubjects(Array.isArray(data.subjects) ? data.subjects : []);
@@ -106,147 +96,80 @@ export default function StudyMaterialPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedClass, studentEmail]);
+  }, [studentClassId, studentEmail]);
 
   useEffect(() => {
-    let cancelled = false;
-    requestVersion.current += 1;
-    setLoading(false);
-    setLoadingOptions(false);
-    setSelectedMaterial("");
-    setMaterialOptions([]);
+    setSelectedChapter("");
     setMaterials([]);
     setPreviewMaterial(null);
-    setHasLoaded(false);
 
-    if (!selectedClass || !selectedSubject || !studentEmail) {
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    async function loadMaterialOptions() {
-      setLoadingOptions(true);
-      setError("");
-      try {
-        const params = new URLSearchParams({
-          class_id: selectedClass,
-          subject_id: selectedSubject,
-          email: studentEmail
-        });
-        const data = await fetchJson(`${API_BASE_URL}/study-material-options?${params.toString()}`);
-        if (!cancelled) {
-          setMaterialOptions(Array.isArray(data.materials) ? data.materials : []);
-        }
-      } catch (loadError) {
-        if (!cancelled) {
-          setError(loadError.message || "Unable to load study materials.");
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingOptions(false);
-        }
-      }
-    }
-
-    loadMaterialOptions();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedClass, selectedSubject, studentEmail]);
-
-  async function handleLoadMaterials(event) {
-    event.preventDefault();
-    if (!selectedMaterial) {
-      setError("Please select a study material.");
+    if (!selectedSubject || !studentEmail) {
+      setLoading(false);
       return;
     }
 
-    const version = ++requestVersion.current;
+    const controller = new AbortController();
+    const params = new URLSearchParams({ subject_id: selectedSubject, email: studentEmail });
     setLoading(true);
     setError("");
-    setHasLoaded(false);
-    setMaterials([]);
-    setPreviewMaterial(null);
+    fetchJson(`${API_BASE_URL}/study-materials?${params}`, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setMaterials(Array.isArray(data.materials) ? data.materials : []);
+      })
+      .catch((failure) => {
+        if (!controller.signal.aborted) setError(failure.message || "Unable to load study materials.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
 
-    try {
-      const data = await fetchJson(
-        `${API_BASE_URL}/study-materials?${new URLSearchParams({ file_id: selectedMaterial, subject_id: selectedSubject, email: studentEmail }).toString()}`
-      );
-      if (version !== requestVersion.current) return;
-      setMaterials(Array.isArray(data.materials) ? data.materials : []);
-      setHasLoaded(true);
-    } catch (loadError) {
-      if (version === requestVersion.current) setError(loadError.message || "Unable to load study materials.");
-    } finally {
-      if (version === requestVersion.current) setLoading(false);
-    }
-  }
+    return () => controller.abort();
+  }, [selectedSubject, studentEmail]);
+
+  const chapterOptions = Array.from(new Map(materials.map((item) => [
+    String(item.chapter_id), { value: String(item.chapter_id), label: item.chapter_name || item.content_title }
+  ])).values()).sort((a, b) => a.label.localeCompare(b.label));
+  const visibleMaterials = selectedChapter
+    ? materials.filter((item) => String(item.chapter_id) === selectedChapter)
+    : materials;
 
   return (
     <DashboardShell>
       <section className="module-page">
         <StudyTabs />
         <div className="module-content-area">
-          <form
+          <div
             className="chapter-selector chapter-page-selector material-selector"
             aria-label="Study material selection"
-            onSubmit={handleLoadMaterials}
           >
-            <AppSelect
-              value={selectedClass}
-              options={classes.map((item) => ({
-                value: item.class_id,
-                label: `${item.class_name}${item.section_name ? ` - ${item.section_name}` : ""}`
-              }))}
-              ariaLabel="Select class"
-              onChange={setSelectedClass}
-              placeholder="Select Class..."
-              searchable
-              className="chapter-app-select"
-            />
             <AppSelect
               value={selectedSubject}
               options={subjects.map((item) => ({ value: item.subject_id, label: item.subject_name }))}
               ariaLabel="Select subject"
               onChange={setSelectedSubject}
-              disabled={!selectedClass || loadingSubjects}
+              disabled={!studentClassId || loadingSubjects}
               placeholder={loadingSubjects ? "Loading Subjects..." : "Select Subject..."}
               searchable
               className="chapter-app-select"
             />
             <AppSelect
-              value={selectedMaterial}
-              options={materialOptions.map((item) => ({
-                value: item.file_id,
-                label: `${item.file_name}${item.chapter_name ? ` — ${item.chapter_name}` : ""}`
-              }))}
-              ariaLabel="Select study material"
+              value={selectedChapter}
+              options={chapterOptions}
+              ariaLabel="Available Chapters"
               onChange={(value) => {
-                requestVersion.current += 1;
-                setLoading(false);
-                setError("");
-                setSelectedMaterial(value);
-                setMaterials([]);
+                setSelectedChapter(String(value));
                 setPreviewMaterial(null);
-                setHasLoaded(false);
               }}
-              disabled={!selectedSubject || loadingOptions || materialOptions.length === 0}
-              placeholder={loadingOptions ? "Loading Materials..." : selectedSubject && !materialOptions.length ? "No materials available" : "Select Study Material..."}
+              disabled={!selectedSubject || loading || !chapterOptions.length}
+              placeholder={loading ? "Loading Chapters..." : "Available Chapters"}
               searchable
               className="chapter-app-select chapter-title-app-select"
             />
-            <button type="submit" disabled={!selectedMaterial || loading || loadingOptions}>
-              {loading ? "Loading" : "Go"}
-            </button>
-          </form>
+          </div>
 
           <article className="module-card material-card">
-            <h2>Study Material</h2>
+            <h2>Chapter Content & Study Material</h2>
             {error && <div className="material-status error" role="alert">{error}</div>}
-            {!error && hasLoaded && materials.length === 0 && (
-              <div className="material-status">This study material is no longer available. Please refresh the material list.</div>
-            )}
             <div className="material-table-wrap">
               <table className="data-table">
                 <thead>
@@ -259,21 +182,21 @@ export default function StudyMaterialPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {materials.map((material) => (
+                  {visibleMaterials.map((material) => (
                     <tr key={material.file_id}>
-                      <td><span className="file-badge pdf">{material.content_type}</span></td>
+                      <td><span className="file-badge">{material.content_type}</span></td>
                       <td>{material.content_title}</td>
-                      <td>Faculty-uploaded study material for the selected subject.</td>
+                      <td>Study material for the selected chapter.</td>
                       <td>{material.file_name}</td>
                       <td>
                         <div className="material-actions">
-                          <button
+                          {material.view_url && <button
                             className="table-action"
                             type="button"
                             onClick={() => setPreviewMaterial(material)}
                           >
                             View
-                          </button>
+                          </button>}
                           <a className="table-action" href={material.download_url}>
                             Download
                           </a>
@@ -281,9 +204,11 @@ export default function StudyMaterialPage() {
                       </td>
                     </tr>
                   ))}
-                  {!hasLoaded && materials.length === 0 && (
+                  {!error && visibleMaterials.length === 0 && (
                     <tr>
-                      <td colSpan="5">Select a subject and study material, then click Go.</td>
+                      <td colSpan="5">{loading ? "Loading study material..." : selectedSubject
+                        ? "No study material has been uploaded for this subject yet."
+                        : "Select a subject to see available study material."}</td>
                     </tr>
                   )}
                 </tbody>
@@ -296,7 +221,7 @@ export default function StudyMaterialPage() {
               <div className="card-title-row">
                 <h2>{previewMaterial.content_title}</h2>
                 <div className="pdf-view-actions">
-                  <a className="soft-button" href={previewMaterial.download_url}>Download File</a>
+                  <a className="soft-button" href={previewMaterial.download_url}>Download file</a>
                   <button className="soft-button" type="button" onClick={() => setPreviewMaterial(null)}>
                     Close
                   </button>
@@ -305,7 +230,7 @@ export default function StudyMaterialPage() {
               <iframe
                 className="pdf-document-frame"
                 src={previewMaterial.view_url}
-                title={`${previewMaterial.content_title} preview`}
+                title={previewMaterial.file_name}
               />
             </article>
           )}

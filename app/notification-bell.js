@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "./student-fetch";
 import { useEffect, useRef, useState } from "react";
 import { getApiBaseUrl } from "./api-base-url";
 import { getLoggedInUserEmail } from "./login-session";
@@ -41,7 +42,6 @@ export default function NotificationBell() {
   const [open, setOpen] = useState(false);
   const [error, setError] = useState("");
   const [assignmentAlertError, setAssignmentAlertError] = useState("");
-  const storageKeyRef = useRef("");
   const studentIdentityRef = useRef("");
 
   useEffect(() => {
@@ -54,15 +54,12 @@ export default function NotificationBell() {
         const email = await getLoggedInUserEmail();
         if (!email) throw new Error("Logged-in student email is unavailable.");
         studentIdentityRef.current = email;
-        storageKeyRef.current = `sgs-read-notifications:${email.toLowerCase()}`;
-        const storedIds = JSON.parse(window.localStorage.getItem(storageKeyRef.current) || "[]");
-        const readIds = new Set(Array.isArray(storedIds) ? storedIds : []);
         const data = await loadStudentNotifications(email);
 
         if (!cancelled) {
           const nextNotifications = (Array.isArray(data.notifications) ? data.notifications : []).map((item) => ({
             ...item,
-            unread: !item.is_read && !readIds.has(item.id)
+            unread: !item.is_read
           }));
           setNotifications(nextNotifications);
           setCount(nextNotifications.filter((item) => item.unread).length);
@@ -85,24 +82,32 @@ export default function NotificationBell() {
     };
   }, []);
 
-  function toggleNotifications() {
-    setOpen((current) => {
-      const nextOpen = !current;
-      if (nextOpen && storageKeyRef.current) {
-        const readIds = notifications.map((item) => item.id);
-        window.localStorage.setItem(storageKeyRef.current, JSON.stringify(readIds));
-        setNotifications((items) => items.map((item) => ({ ...item, unread: false })));
-        setCount(0);
-        if (studentIdentityRef.current && readIds.length > 0) {
-          fetch(`${API_BASE_URL}/notifications/read`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email: studentIdentityRef.current, notification_ids: readIds })
-          }).catch(() => {});
-        }
+  async function toggleNotifications() {
+    setOpen(!open);
+    if (open || !studentIdentityRef.current) return;
+
+    const unreadIds = notifications.filter((item) => item.unread).map((item) => item.id);
+    if (!unreadIds.length) return;
+
+    try {
+      for (let offset = 0; offset < unreadIds.length; offset += 100) {
+        const response = await studentFetch(API_BASE_URL + "/notifications/read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: studentIdentityRef.current,
+            notification_ids: unreadIds.slice(offset, offset + 100)
+          })
+        });
+        if (!response.ok) throw new Error("Unable to update read status.");
       }
-      return nextOpen;
-    });
+      const data = await loadStudentNotifications(studentIdentityRef.current);
+      const items = (data.notifications || []).map((item) => ({ ...item, unread: !item.is_read }));
+      setNotifications(items);
+      setCount(items.filter((item) => item.unread).length);
+    } catch (failure) {
+      setError(failure.message);
+    }
   }
 
   useEffect(() => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "./student-fetch";
 import { useEffect, useState } from "react";
 import { getApiBaseUrl } from "./api-base-url";
 import { getLoggedInUserEmail } from "./login-session";
@@ -72,7 +73,7 @@ export default function LoginUpdatePopup({ enabled = true }) {
     setVisible(false);
     if (!studentIdentity || notificationIds.length === 0) return;
     try {
-      await fetch(`${API_BASE_URL}/notifications/read`, {
+      await studentFetch(`${API_BASE_URL}/notifications/read`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: studentIdentity, notification_ids: notificationIds })

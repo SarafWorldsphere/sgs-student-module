@@ -1,5 +1,6 @@
 "use client";
 
+import { studentFetch } from "./student-fetch";
 import { createContext, useContext, useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -126,9 +127,7 @@ function useCurrentStudent() {
         }
 
         const params = new URLSearchParams({ email });
-        const response = await fetch(`${API_BASE_URL}/students/current?${params.toString()}`, {
-          credentials: "include"
-        });
+        const response = await studentFetch(`${API_BASE_URL}/students/current?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
 
         if (!cancelled && response.status === 403) {
@@ -302,7 +301,7 @@ function DashboardShellFrame({ children }) {
           <div className="student-card">
             <Avatar />
             <div className="student-info">
-              <p>Welcome back,</p>
+              <p>Powered by SWAIS AI</p>
               <h1>{studentName}</h1>
               <div className="chips">
                 <span>Roll No.: {rollNo}</span>

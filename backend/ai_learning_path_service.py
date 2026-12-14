@@ -174,7 +174,7 @@ class DeepSeekLearningPathLLM:
             "required_json_shape": {
                 "summary": "short learner-friendly summary",
                 "focus_area": "main improvement area",
-                "steps": ["4 to 6 concrete study steps"],
+                "steps": ["7 to 8 concrete study steps" if "assessments" in metrics else "4 to 6 concrete study steps"],
                 "recommended_materials": ["3 recommended materials"],
             },
         }
@@ -271,7 +271,9 @@ class GeminiLearningPathLLM:
             "chapter_title": chapter_title,
             "classification": classification,
             "metrics": metrics,
-            "instructions": "Return concise JSON only: summary, focus_area, steps, recommended_materials.",
+            "instructions": ("Use the supplied assessment names and results. Write 7 to 8 ordered study steps. "
+                             if "assessments" in metrics else "")
+                            + "Return concise JSON only: summary, focus_area, steps, recommended_materials.",
         }
         payload = {
             "contents": [
@@ -401,6 +403,8 @@ def _list_or_default(value: Any, default: list[str]) -> list[str]:
 
 
 def _focus_area(metrics: dict[str, int]) -> str:
+    if "overall_score" in metrics:
+        return "Review the topics that need practice, then check your understanding with a short self-test."
     if "assignment_marks" in metrics or "unit_test_marks" in metrics:
         assignment_marks = metrics.get("assignment_marks", 0)
         quiz_score = metrics.get("quiz_score", 0)
