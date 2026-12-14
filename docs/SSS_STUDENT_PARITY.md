@@ -8,9 +8,10 @@ path requires the signed student selection issued by the SaaS login app.
 
 - Configure the same `STUDENT_SELECTION_SECRET` in the SSS login service and
   Student API. Configure `STUDENT_MOCK_TEST_SECRET` for the Student API.
-- Apply `006_saas_student_parity.sql` and `007_saas_saved_practice.sql` to the
-  shared `saraswati` database through the reviewed migration process.
-  Migration 006 was already applied to the test database and is repeatable.
+- Check migration history in the target `saraswati` database. Apply pending migrations in this order:
+  1. `005_allow_sss_shared_student_email.sql`
+  2. `006_saas_student_parity.sql`
+  3. `007_saas_saved_practice.sql`
 - Set `is_textbook` explicitly on verified textbook and faculty PDF mappings.
   Unclassified rows are omitted from the textbook and faculty views. Where only
   a chapter_content PDF URL exists, verify and map that file to the chapter in
