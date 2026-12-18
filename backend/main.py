@@ -796,7 +796,7 @@ async def get_current_assignments(
                     LEFT JOIN sgs_assignment_results r
                       ON r.assignment_id = a.assignment_id
                      AND r.student_id = %s
-                     AND COALESCE(r.record_status, 'ACTIVE') = 'ACTIVE'
+                     AND UPPER(COALESCE(r.record_status, 'ACTIVE')) = 'ACTIVE'
                     WHERE a.class_id = %s
                       AND COALESCE(a.record_status, 'Active') = 'Active'
                     ORDER BY a.created_datetime DESC NULLS LAST, a.assignment_id DESC
@@ -933,7 +933,7 @@ async def submit_assignment(payload: AssignmentSubmissionInput):
                     FROM sgs_assignment_results
                     WHERE assignment_id = %s
                       AND student_id = %s
-                      AND COALESCE(record_status, 'ACTIVE') = 'ACTIVE'
+                      AND UPPER(COALESCE(record_status, 'ACTIVE')) = 'ACTIVE'
                     LIMIT 1;
                     """,
                     (payload.assignment_id, student["student_id"]),
