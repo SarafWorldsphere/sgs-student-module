@@ -297,20 +297,47 @@ export default function AssignmentsPage() {
               <table className="data-table">
                 <thead><tr><th>Assignment</th><th>Action</th></tr></thead>
                 <tbody>
-                  {visibleAssignments.flatMap((assignment) => {
-                    const rows = assignment.attachments?.length ? assignment.attachments : [null];
-                    return rows.map((attachment) => (
-                    <tr key={attachment?.file_id || `assignment-${assignment.assignment_id}`}>
-                      <td data-label="Assignment">{assignment.assignment_title}
-                        <small className={styles.metadata}>Created: {formatDate(assignment.created_datetime)} · Due: {formatDate(assignment.due_date)} · {isCompleted(assignment) ? "Completed" : "Pending"}</small>
+                  {visibleAssignments.map((assignment) => (
+                    <tr key={assignment.assignment_id}>
+                      <td data-label="Assignment">
+                        {assignment.assignment_title}
+                        <small className={styles.metadata}>
+                          Created: {formatDate(assignment.created_datetime)} ·
+                          Due: {formatDate(assignment.due_date)} ·
+                          {isCompleted(assignment) ? "Completed" : "Pending"}
+                        </small>
                       </td>
+
                       <td data-label="Action">
-                        {attachment ? <a className="table-action" href={attachment.view_url} target="_blank" rel="noreferrer" onClick={() => selectAssignment(assignment)}>
-                          {attachment.file_name?.toLowerCase().endsWith(".pdf") ? "View PDF" : "View File"}
-                        </a> : <button className="table-action" type="button" onClick={() => selectAssignment(assignment)}>Open</button>}
+                        {assignment.attachments?.length > 0 ? (
+                          <div className={styles.attachmentList}>
+                            {assignment.attachments.map((attachment, index) => (
+                              <a
+                                key={attachment.file_id || `${assignment.assignment_id}-${index}`}
+                                className="table-action"
+                                href={attachment.view_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={() => selectAssignment(assignment)}
+                              >
+                                {attachment.file_name?.toLowerCase().endsWith(".pdf")
+                                  ? `View PDF ${index + 1}`
+                                  : `View File ${index + 1}`}
+                              </a>
+                            ))}
+                          </div>
+                        ) : (
+                          <button
+                            className="table-action"
+                            type="button"
+                            onClick={() => selectAssignment(assignment)}
+                          >
+                            Open
+                          </button>
+                        )}
                       </td>
                     </tr>
-                  ));})}
+                  ))}
                   {loading && <tr><td colSpan="2" role="status">Loading assignments…</td></tr>}
                   {!loading && visibleAssignments.length === 0 && <tr><td colSpan="2">No assignments in this category.</td></tr>}
                 </tbody>
